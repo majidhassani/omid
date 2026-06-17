@@ -1,0 +1,8 @@
+.env
+.DS_Store
+.gocache/
+bin/
+dist/
+tmp/
+coverage.out
+*.log

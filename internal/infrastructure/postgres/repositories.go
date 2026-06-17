@@ -1,0 +1,934 @@
+package postgres
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/majid/omid-booking/internal/domain/booking"
+	"github.com/majid/omid-booking/internal/domain/business"
+	"github.com/majid/omid-booking/internal/domain/common"
+	"github.com/majid/omid-booking/internal/domain/favorite"
+	"github.com/majid/omid-booking/internal/domain/referral"
+	"github.com/majid/omid-booking/internal/domain/review"
+	"github.com/majid/omid-booking/internal/domain/service"
+	"github.com/majid/omid-booking/internal/domain/staff"
+	"github.com/majid/omid-booking/internal/domain/user"
+	"github.com/majid/omid-booking/internal/shared/apperror"
+	"github.com/majid/omid-booking/internal/shared/pagination"
+)
+
+type scanner interface {
+	Scan(dest ...any) error
+}
+
+func mapErr(err error, notFoundMessage string) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, pgx.ErrNoRows) {
+		return apperror.New(apperror.NotFound, notFoundMessage)
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		switch pgErr.Code {
+		case "23505":
+			return apperror.New(apperror.Conflict, "resource already exists")
+		case "23P01":
+			return apperror.New(apperror.Conflict, "booking conflicts with an existing booking")
+		}
+	}
+	return apperror.Wrap(apperror.Internal, "database operation failed", err)
+}
+
+func execOne(tag pgconn.CommandTag, err error, notFoundMessage string) error {
+	if err != nil {
+		return mapErr(err, notFoundMessage)
+	}
+	if tag.RowsAffected() == 0 {
+		return apperror.New(apperror.NotFound, notFoundMessage)
+	}
+	return nil
+}
+
+func encodeWorkingHours(hours []common.WorkingPeriod) ([]byte, error) {
+	if len(hours) == 0 {
+		hours = common.DefaultWorkingHours()
+	}
+	return json.Marshal(hours)
+}
+
+func decodeWorkingHours(raw []byte) []common.WorkingPeriod {
+	if len(raw) == 0 {
+		return common.DefaultWorkingHours()
+	}
+	var hours []common.WorkingPeriod
+	if err := json.Unmarshal(raw, &hours); err != nil || len(hours) == 0 {
+		return common.DefaultWorkingHours()
+	}
+	return hours
+}
+
+func nullTimePtr(value sql.NullTime) *time.Time {
+	if !value.Valid {
+		return nil
+	}
+	t := value.Time
+	return &t
+}
+
+func nullUUIDPtr(value sql.NullString) *uuid.UUID {
+	if !value.Valid || value.String == "" {
+		return nil
+	}
+	id, err := uuid.Parse(value.String)
+	if err != nil {
+		return nil
+	}
+	return &id
+}
+
+func ptrUUIDValue(id *uuid.UUID) any {
+	if id == nil {
+		return nil
+	}
+	return *id
+}
+
+type UserRepository struct {
+	db *pgxpool.Pool
+}
+
+func NewUserRepository(db *pgxpool.Pool) *UserRepository {
+	return &UserRepository{db: db}
+}
+
+func (r *UserRepository) Create(ctx context.Context, u *user.User) error {
+	query := `
+		INSERT INTO users (id, username, password_hash, full_name, role, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)`
+	_, err := r.db.Exec(ctx, query, u.ID, strings.ToLower(u.Username), u.PasswordHash, u.FullName, u.Role, u.CreatedAt, u.UpdatedAt)
+	return mapErr(err, "user not found")
+}
+
+func (r *UserRepository) FindByID(ctx context.Context, id uuid.UUID) (*user.User, error) {
+	query := `
+		SELECT id, username, password_hash, full_name, role, created_at, updated_at, deleted_at
+		FROM users WHERE id = $1 AND deleted_at IS NULL`
+	return scanUser(r.db.QueryRow(ctx, query, id))
+}
+
+func (r *UserRepository) FindByUsername(ctx context.Context, username string) (*user.User, error) {
+	query := `
+		SELECT id, username, password_hash, full_name, role, created_at, updated_at, deleted_at
+		FROM users WHERE lower(username) = lower($1) AND deleted_at IS NULL`
+	return scanUser(r.db.QueryRow(ctx, query, username))
+}
+
+func (r *UserRepository) List(ctx context.Context, filter user.ListFilter) ([]user.User, int, error) {
+	page := filter.Pagination
+	if page.PerPage == 0 {
+		page = pagination.New(0, 0)
+	}
+	conditions := []string{"deleted_at IS NULL"}
+	args := []any{}
+	if filter.Role != nil {
+		args = append(args, *filter.Role)
+		conditions = append(conditions, fmt.Sprintf("role = $%d", len(args)))
+	}
+	where := "WHERE " + strings.Join(conditions, " AND ")
+	var total int
+	if err := r.db.QueryRow(ctx, "SELECT count(*) FROM users "+where, args...).Scan(&total); err != nil {
+		return nil, 0, mapErr(err, "users not found")
+	}
+	args = append(args, page.Limit(), page.Offset())
+	query := fmt.Sprintf(`
+		SELECT id, username, password_hash, full_name, role, created_at, updated_at, deleted_at
+		FROM users %s ORDER BY created_at DESC LIMIT $%d OFFSET $%d`, where, len(args)-1, len(args))
+	rows, err := r.db.Query(ctx, query, args...)
+	if err != nil {
+		return nil, 0, mapErr(err, "users not found")
+	}
+	defer rows.Close()
+	users := []user.User{}
+	for rows.Next() {
+		u, err := scanUser(rows)
+		if err != nil {
+			return nil, 0, err
+		}
+		users = append(users, *u)
+	}
+	return users, total, mapErr(rows.Err(), "users not found")
+}
+
+func scanUser(row scanner) (*user.User, error) {
+	var u user.User
+	var deletedAt sql.NullTime
+	if err := row.Scan(&u.ID, &u.Username, &u.PasswordHash, &u.FullName, &u.Role, &u.CreatedAt, &u.UpdatedAt, &deletedAt); err != nil {
+		return nil, mapErr(err, "user not found")
+	}
+	u.DeletedAt = nullTimePtr(deletedAt)
+	return &u, nil
+}
+
+type BusinessRepository struct {
+	db *pgxpool.Pool
+}
+
+func NewBusinessRepository(db *pgxpool.Pool) *BusinessRepository {
+	return &BusinessRepository{db: db}
+}
+
+func (r *BusinessRepository) Create(ctx context.Context, b *business.Business) error {
+	hours, err := encodeWorkingHours(b.WorkingHours)
+	if err != nil {
+		return apperror.Wrap(apperror.Invalid, "invalid working hours", err)
+	}
+	query := `
+		INSERT INTO businesses (
+			id, owner_id, name, description, category, address, latitude, longitude, phone,
+			cover_image_url, gallery_image_urls, working_hours, status, average_rating,
+			review_count, created_at, updated_at
+		)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`
+	_, err = r.db.Exec(ctx, query,
+		b.ID, b.OwnerID, b.Name, b.Description, b.Category, b.Address, b.Latitude, b.Longitude, b.Phone,
+		b.CoverImageURL, b.GalleryImageURLs, hours, b.Status, b.AverageRating, b.ReviewCount, b.CreatedAt, b.UpdatedAt,
+	)
+	return mapErr(err, "business not found")
+}
+
+func (r *BusinessRepository) Update(ctx context.Context, b *business.Business) error {
+	hours, err := encodeWorkingHours(b.WorkingHours)
+	if err != nil {
+		return apperror.Wrap(apperror.Invalid, "invalid working hours", err)
+	}
+	query := `
+		UPDATE businesses SET
+			name=$2, description=$3, category=$4, address=$5, latitude=$6, longitude=$7, phone=$8,
+			cover_image_url=$9, gallery_image_urls=$10, working_hours=$11, status=$12, updated_at=now()
+		WHERE id=$1 AND deleted_at IS NULL`
+	tag, err := r.db.Exec(ctx, query,
+		b.ID, b.Name, b.Description, b.Category, b.Address, b.Latitude, b.Longitude, b.Phone,
+		b.CoverImageURL, b.GalleryImageURLs, hours, b.Status,
+	)
+	return execOne(tag, err, "business not found")
+}
+
+func (r *BusinessRepository) FindByID(ctx context.Context, id uuid.UUID) (*business.Business, error) {
+	query := businessSelect() + " WHERE b.id = $1 AND b.deleted_at IS NULL"
+	return scanBusiness(r.db.QueryRow(ctx, query, id))
+}
+
+func (r *BusinessRepository) Search(ctx context.Context, filter business.SearchFilter) ([]business.Business, int, error) {
+	page := filter.Pagination
+	if page.PerPage == 0 {
+		page = pagination.New(0, 0)
+	}
+	conditions := []string{"b.deleted_at IS NULL", "b.status = 'ACTIVE'"}
+	args := []any{}
+	if filter.Category != "" {
+		args = append(args, filter.Category)
+		conditions = append(conditions, fmt.Sprintf("lower(b.category) = lower($%d)", len(args)))
+	}
+	if filter.MinRating != nil {
+		args = append(args, *filter.MinRating)
+		conditions = append(conditions, fmt.Sprintf("b.average_rating >= $%d", len(args)))
+	}
+	if filter.Service != "" {
+		args = append(args, "%"+strings.ToLower(filter.Service)+"%")
+		conditions = append(conditions, fmt.Sprintf(`
+			EXISTS (
+				SELECT 1 FROM services s
+				WHERE s.business_id = b.id AND s.deleted_at IS NULL AND s.active = true
+				AND lower(s.name) LIKE $%d
+			)`, len(args)))
+	}
+	if filter.OpenNow != nil && *filter.OpenNow {
+		conditions = append(conditions, `
+			EXISTS (
+				SELECT 1 FROM jsonb_to_recordset(b.working_hours) AS wh(weekday int, open text, close text, closed bool)
+				WHERE wh.weekday = EXTRACT(DOW FROM now() AT TIME ZONE 'UTC')::int
+				AND COALESCE(wh.closed, false) = false
+				AND (now() AT TIME ZONE 'UTC')::time >= wh.open::time
+				AND (now() AT TIME ZONE 'UTC')::time < wh.close::time
+			)`)
+	}
+	if filter.Latitude != nil && filter.Longitude != nil && filter.RadiusKM != nil {
+		args = append(args, *filter.Latitude, *filter.Longitude, *filter.RadiusKM)
+		latParam := len(args) - 2
+		lngParam := len(args) - 1
+		radiusParam := len(args)
+		conditions = append(conditions, fmt.Sprintf(`
+			(6371 * acos(
+				least(1, greatest(-1,
+					cos(radians($%d)) * cos(radians(b.latitude)) *
+					cos(radians(b.longitude) - radians($%d)) +
+					sin(radians($%d)) * sin(radians(b.latitude))
+				))
+			)) <= $%d`, latParam, lngParam, latParam, radiusParam))
+	}
+	where := "WHERE " + strings.Join(conditions, " AND ")
+	var total int
+	if err := r.db.QueryRow(ctx, "SELECT count(*) FROM businesses b "+where, args...).Scan(&total); err != nil {
+		return nil, 0, mapErr(err, "businesses not found")
+	}
+	sortClause := "b.created_at DESC"
+	switch filter.Sort {
+	case "rating":
+		sortClause = "b.average_rating DESC, b.review_count DESC"
+	case "name":
+		sortClause = "b.name ASC"
+	case "distance":
+		if filter.Latitude != nil && filter.Longitude != nil {
+			args = append(args, *filter.Latitude, *filter.Longitude)
+			sortClause = fmt.Sprintf(`
+				(6371 * acos(
+					least(1, greatest(-1,
+						cos(radians($%d)) * cos(radians(b.latitude)) *
+						cos(radians(b.longitude) - radians($%d)) +
+						sin(radians($%d)) * sin(radians(b.latitude))
+					))
+				)) ASC`, len(args)-1, len(args), len(args)-1)
+		}
+	}
+	args = append(args, page.Limit(), page.Offset())
+	query := fmt.Sprintf("%s %s ORDER BY %s LIMIT $%d OFFSET $%d", businessSelect(), where, sortClause, len(args)-1, len(args))
+	rows, err := r.db.Query(ctx, query, args...)
+	if err != nil {
+		return nil, 0, mapErr(err, "businesses not found")
+	}
+	defer rows.Close()
+	businesses := []business.Business{}
+	for rows.Next() {
+		b, err := scanBusiness(rows)
+		if err != nil {
+			return nil, 0, err
+		}
+		businesses = append(businesses, *b)
+	}
+	return businesses, total, mapErr(rows.Err(), "businesses not found")
+}
+
+func (r *BusinessRepository) ListAdmin(ctx context.Context, page pagination.Page) ([]business.Business, int, error) {
+	if page.PerPage == 0 {
+		page = pagination.New(0, 0)
+	}
+	var total int
+	if err := r.db.QueryRow(ctx, "SELECT count(*) FROM businesses WHERE deleted_at IS NULL").Scan(&total); err != nil {
+		return nil, 0, mapErr(err, "businesses not found")
+	}
+	query := businessSelect() + " WHERE b.deleted_at IS NULL ORDER BY b.created_at DESC LIMIT $1 OFFSET $2"
+	rows, err := r.db.Query(ctx, query, page.Limit(), page.Offset())
+	if err != nil {
+		return nil, 0, mapErr(err, "businesses not found")
+	}
+	defer rows.Close()
+	businesses := []business.Business{}
+	for rows.Next() {
+		b, err := scanBusiness(rows)
+		if err != nil {
+			return nil, 0, err
+		}
+		businesses = append(businesses, *b)
+	}
+	return businesses, total, mapErr(rows.Err(), "businesses not found")
+}
+
+func (r *BusinessRepository) UpdateStatus(ctx context.Context, id uuid.UUID, status business.Status) error {
+	tag, err := r.db.Exec(ctx, "UPDATE businesses SET status=$2, updated_at=now() WHERE id=$1 AND deleted_at IS NULL", id, status)
+	return execOne(tag, err, "business not found")
+}
+
+func (r *BusinessRepository) UpdateRatingSummary(ctx context.Context, id uuid.UUID) error {
+	query := `
+		UPDATE businesses SET
+			average_rating = COALESCE((SELECT ROUND(AVG(rating)::numeric, 2) FROM reviews WHERE business_id=$1 AND status='VISIBLE' AND deleted_at IS NULL), 0),
+			review_count = COALESCE((SELECT count(*) FROM reviews WHERE business_id=$1 AND status='VISIBLE' AND deleted_at IS NULL), 0),
+			updated_at = now()
+		WHERE id=$1 AND deleted_at IS NULL`
+	tag, err := r.db.Exec(ctx, query, id)
+	return execOne(tag, err, "business not found")
+}
+
+func businessSelect() string {
+	return `
+		SELECT b.id, b.owner_id, b.name, b.description, b.category, b.address, b.latitude, b.longitude,
+			b.phone, b.cover_image_url, b.gallery_image_urls, b.working_hours, b.status,
+			b.average_rating, b.review_count, b.created_at, b.updated_at, b.deleted_at
+		FROM businesses b`
+}
+
+func scanBusiness(row scanner) (*business.Business, error) {
+	var b business.Business
+	var workingHours []byte
+	var deletedAt sql.NullTime
+	if err := row.Scan(
+		&b.ID, &b.OwnerID, &b.Name, &b.Description, &b.Category, &b.Address, &b.Latitude, &b.Longitude,
+		&b.Phone, &b.CoverImageURL, &b.GalleryImageURLs, &workingHours, &b.Status,
+		&b.AverageRating, &b.ReviewCount, &b.CreatedAt, &b.UpdatedAt, &deletedAt,
+	); err != nil {
+		return nil, mapErr(err, "business not found")
+	}
+	b.WorkingHours = decodeWorkingHours(workingHours)
+	b.DeletedAt = nullTimePtr(deletedAt)
+	if b.GalleryImageURLs == nil {
+		b.GalleryImageURLs = []string{}
+	}
+	return &b, nil
+}
+
+type ServiceRepository struct {
+	db *pgxpool.Pool
+}
+
+func NewServiceRepository(db *pgxpool.Pool) *ServiceRepository {
+	return &ServiceRepository{db: db}
+}
+
+func (r *ServiceRepository) Create(ctx context.Context, svc *service.Service) error {
+	query := `
+		INSERT INTO services (id, business_id, name, description, duration_minutes, price_cents, active, created_at, updated_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`
+	_, err := r.db.Exec(ctx, query, svc.ID, svc.BusinessID, svc.Name, svc.Description, svc.DurationMinutes, svc.PriceCents, svc.Active, svc.CreatedAt, svc.UpdatedAt)
+	return mapErr(err, "service not found")
+}
+
+func (r *ServiceRepository) Update(ctx context.Context, svc *service.Service) error {
+	query := `
+		UPDATE services SET name=$2, description=$3, duration_minutes=$4, price_cents=$5, active=$6, updated_at=now()
+		WHERE id=$1 AND deleted_at IS NULL`
+	tag, err := r.db.Exec(ctx, query, svc.ID, svc.Name, svc.Description, svc.DurationMinutes, svc.PriceCents, svc.Active)
+	return execOne(tag, err, "service not found")
+}
+
+func (r *ServiceRepository) FindByID(ctx context.Context, id uuid.UUID) (*service.Service, error) {
+	query := `
+		SELECT id, business_id, name, description, duration_minutes, price_cents, active, created_at, updated_at, deleted_at
+		FROM services WHERE id=$1 AND deleted_at IS NULL`
+	return scanService(r.db.QueryRow(ctx, query, id))
+}
+
+func (r *ServiceRepository) ListByBusiness(ctx context.Context, businessID uuid.UUID, activeOnly bool) ([]service.Service, error) {
+	query := `
+		SELECT id, business_id, name, description, duration_minutes, price_cents, active, created_at, updated_at, deleted_at
+		FROM services WHERE business_id=$1 AND deleted_at IS NULL`
+	args := []any{businessID}
+	if activeOnly {
+		query += " AND active = true"
+	}
+	query += " ORDER BY name ASC"
+	rows, err := r.db.Query(ctx, query, args...)
+	if err != nil {
+		return nil, mapErr(err, "services not found")
+	}
+	defer rows.Close()
+	services := []service.Service{}
+	for rows.Next() {
+		svc, err := scanService(rows)
+		if err != nil {
+			return nil, err
+		}
+		services = append(services, *svc)
+	}
+	return services, mapErr(rows.Err(), "services not found")
+}
+
+func scanService(row scanner) (*service.Service, error) {
+	var svc service.Service
+	var deletedAt sql.NullTime
+	if err := row.Scan(&svc.ID, &svc.BusinessID, &svc.Name, &svc.Description, &svc.DurationMinutes, &svc.PriceCents, &svc.Active, &svc.CreatedAt, &svc.UpdatedAt, &deletedAt); err != nil {
+		return nil, mapErr(err, "service not found")
+	}
+	svc.DeletedAt = nullTimePtr(deletedAt)
+	return &svc, nil
+}
+
+type StaffRepository struct {
+	db *pgxpool.Pool
+}
+
+func NewStaffRepository(db *pgxpool.Pool) *StaffRepository {
+	return &StaffRepository{db: db}
+}
+
+func (r *StaffRepository) Create(ctx context.Context, member *staff.StaffMember) error {
+	hours, err := encodeWorkingHours(member.WorkingHours)
+	if err != nil {
+		return apperror.Wrap(apperror.Invalid, "invalid working hours", err)
+	}
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return mapErr(err, "staff member not found")
+	}
+	defer tx.Rollback(ctx)
+	query := `
+		INSERT INTO staff_members (id, business_id, user_id, name, bio, active, working_hours, created_at, updated_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`
+	if _, err := tx.Exec(ctx, query, member.ID, member.BusinessID, ptrUUIDValue(member.UserID), member.Name, member.Bio, member.Active, hours, member.CreatedAt, member.UpdatedAt); err != nil {
+		return mapErr(err, "staff member not found")
+	}
+	for _, serviceID := range member.AssignedServiceIDs {
+		if _, err := tx.Exec(ctx, "INSERT INTO staff_services (staff_id, service_id) VALUES ($1,$2) ON CONFLICT DO NOTHING", member.ID, serviceID); err != nil {
+			return mapErr(err, "staff member not found")
+		}
+	}
+	return mapErr(tx.Commit(ctx), "staff member not found")
+}
+
+func (r *StaffRepository) Update(ctx context.Context, member *staff.StaffMember) error {
+	hours, err := encodeWorkingHours(member.WorkingHours)
+	if err != nil {
+		return apperror.Wrap(apperror.Invalid, "invalid working hours", err)
+	}
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return mapErr(err, "staff member not found")
+	}
+	defer tx.Rollback(ctx)
+	query := `
+		UPDATE staff_members SET user_id=$2, name=$3, bio=$4, active=$5, working_hours=$6, updated_at=now()
+		WHERE id=$1 AND deleted_at IS NULL`
+	tag, err := tx.Exec(ctx, query, member.ID, ptrUUIDValue(member.UserID), member.Name, member.Bio, member.Active, hours)
+	if err := execOne(tag, err, "staff member not found"); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, "DELETE FROM staff_services WHERE staff_id=$1", member.ID); err != nil {
+		return mapErr(err, "staff member not found")
+	}
+	for _, serviceID := range member.AssignedServiceIDs {
+		if _, err := tx.Exec(ctx, "INSERT INTO staff_services (staff_id, service_id) VALUES ($1,$2) ON CONFLICT DO NOTHING", member.ID, serviceID); err != nil {
+			return mapErr(err, "staff member not found")
+		}
+	}
+	return mapErr(tx.Commit(ctx), "staff member not found")
+}
+
+func (r *StaffRepository) FindByID(ctx context.Context, id uuid.UUID) (*staff.StaffMember, error) {
+	query := staffSelect() + " WHERE sm.id=$1 AND sm.deleted_at IS NULL"
+	member, err := scanStaff(r.db.QueryRow(ctx, query, id))
+	if err != nil {
+		return nil, err
+	}
+	member.AssignedServiceIDs, err = r.staffServices(ctx, member.ID)
+	if err != nil {
+		return nil, err
+	}
+	return member, nil
+}
+
+func (r *StaffRepository) ListByBusiness(ctx context.Context, businessID uuid.UUID, activeOnly bool) ([]staff.StaffMember, error) {
+	query := staffSelect() + " WHERE sm.business_id=$1 AND sm.deleted_at IS NULL"
+	if activeOnly {
+		query += " AND sm.active = true"
+	}
+	query += " ORDER BY sm.name ASC"
+	rows, err := r.db.Query(ctx, query, businessID)
+	if err != nil {
+		return nil, mapErr(err, "staff members not found")
+	}
+	defer rows.Close()
+	members := []staff.StaffMember{}
+	for rows.Next() {
+		member, err := scanStaff(rows)
+		if err != nil {
+			return nil, err
+		}
+		member.AssignedServiceIDs, err = r.staffServices(ctx, member.ID)
+		if err != nil {
+			return nil, err
+		}
+		members = append(members, *member)
+	}
+	return members, mapErr(rows.Err(), "staff members not found")
+}
+
+func (r *StaffRepository) staffServices(ctx context.Context, staffID uuid.UUID) ([]uuid.UUID, error) {
+	rows, err := r.db.Query(ctx, "SELECT service_id FROM staff_services WHERE staff_id=$1 ORDER BY service_id", staffID)
+	if err != nil {
+		return nil, mapErr(err, "staff services not found")
+	}
+	defer rows.Close()
+	ids := []uuid.UUID{}
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, mapErr(err, "staff services not found")
+		}
+		ids = append(ids, id)
+	}
+	return ids, mapErr(rows.Err(), "staff services not found")
+}
+
+func staffSelect() string {
+	return `
+		SELECT sm.id, sm.business_id, sm.user_id::text, sm.name, sm.bio, sm.active, sm.working_hours, sm.created_at, sm.updated_at, sm.deleted_at
+		FROM staff_members sm`
+}
+
+func scanStaff(row scanner) (*staff.StaffMember, error) {
+	var member staff.StaffMember
+	var userID sql.NullString
+	var workingHours []byte
+	var deletedAt sql.NullTime
+	if err := row.Scan(&member.ID, &member.BusinessID, &userID, &member.Name, &member.Bio, &member.Active, &workingHours, &member.CreatedAt, &member.UpdatedAt, &deletedAt); err != nil {
+		return nil, mapErr(err, "staff member not found")
+	}
+	member.UserID = nullUUIDPtr(userID)
+	member.WorkingHours = decodeWorkingHours(workingHours)
+	member.DeletedAt = nullTimePtr(deletedAt)
+	return &member, nil
+}
+
+type BookingRepository struct {
+	db *pgxpool.Pool
+}
+
+func NewBookingRepository(db *pgxpool.Pool) *BookingRepository {
+	return &BookingRepository{db: db}
+}
+
+func (r *BookingRepository) Create(ctx context.Context, bk *booking.Booking) error {
+	tx, err := r.db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable})
+	if err != nil {
+		return mapErr(err, "booking not found")
+	}
+	defer tx.Rollback(ctx)
+	if bk.StaffID != nil {
+		conflict, err := hasStaffConflictTx(ctx, tx, *bk.StaffID, bk.StartTime, bk.EndTime, nil)
+		if err != nil {
+			return err
+		}
+		if conflict {
+			return apperror.New(apperror.Conflict, "staff member already has a booking in this time range")
+		}
+	}
+	query := `
+		INSERT INTO bookings (id, customer_id, business_id, service_id, staff_id, start_time, end_time, status, notes, created_at, updated_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`
+	if _, err := tx.Exec(ctx, query, bk.ID, bk.CustomerID, bk.BusinessID, bk.ServiceID, ptrUUIDValue(bk.StaffID), bk.StartTime, bk.EndTime, bk.Status, bk.Notes, bk.CreatedAt, bk.UpdatedAt); err != nil {
+		return mapErr(err, "booking not found")
+	}
+	return mapErr(tx.Commit(ctx), "booking not found")
+}
+
+func (r *BookingRepository) FindByID(ctx context.Context, id uuid.UUID) (*booking.Booking, error) {
+	query := bookingSelect() + " WHERE id=$1 AND deleted_at IS NULL"
+	return scanBooking(r.db.QueryRow(ctx, query, id))
+}
+
+func (r *BookingRepository) UpdateStatus(ctx context.Context, id uuid.UUID, status booking.Status) error {
+	tag, err := r.db.Exec(ctx, "UPDATE bookings SET status=$2, updated_at=now() WHERE id=$1 AND deleted_at IS NULL", id, status)
+	return execOne(tag, err, "booking not found")
+}
+
+func (r *BookingRepository) HasStaffConflict(ctx context.Context, staffID uuid.UUID, start, end time.Time, excludeBookingID *uuid.UUID) (bool, error) {
+	return hasStaffConflictTx(ctx, r.db, staffID, start, end, excludeBookingID)
+}
+
+type queryer interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+func hasStaffConflictTx(ctx context.Context, q queryer, staffID uuid.UUID, start, end time.Time, excludeBookingID *uuid.UUID) (bool, error) {
+	args := []any{staffID, start, end}
+	query := `
+		SELECT EXISTS (
+			SELECT 1 FROM bookings
+			WHERE staff_id=$1
+			AND deleted_at IS NULL
+			AND status IN ('PENDING', 'CONFIRMED')
+			AND start_time < $3
+			AND end_time > $2`
+	if excludeBookingID != nil {
+		args = append(args, *excludeBookingID)
+		query += fmt.Sprintf(" AND id <> $%d", len(args))
+	}
+	query += ")"
+	var exists bool
+	if err := q.QueryRow(ctx, query, args...).Scan(&exists); err != nil {
+		return false, mapErr(err, "booking conflict not found")
+	}
+	return exists, nil
+}
+
+func (r *BookingRepository) List(ctx context.Context, filter booking.ListFilter) ([]booking.Booking, int, error) {
+	page := filter.Pagination
+	if page.PerPage == 0 {
+		page = pagination.New(0, 0)
+	}
+	conditions := []string{"deleted_at IS NULL"}
+	args := []any{}
+	if filter.CustomerID != nil {
+		args = append(args, *filter.CustomerID)
+		conditions = append(conditions, fmt.Sprintf("customer_id=$%d", len(args)))
+	}
+	if filter.BusinessID != nil {
+		args = append(args, *filter.BusinessID)
+		conditions = append(conditions, fmt.Sprintf("business_id=$%d", len(args)))
+	}
+	if filter.StaffID != nil {
+		args = append(args, *filter.StaffID)
+		conditions = append(conditions, fmt.Sprintf("staff_id=$%d", len(args)))
+	}
+	if filter.Status != nil {
+		args = append(args, *filter.Status)
+		conditions = append(conditions, fmt.Sprintf("status=$%d", len(args)))
+	}
+	if filter.From != nil {
+		args = append(args, *filter.From)
+		conditions = append(conditions, fmt.Sprintf("start_time >= $%d", len(args)))
+	}
+	if filter.To != nil {
+		args = append(args, *filter.To)
+		conditions = append(conditions, fmt.Sprintf("start_time < $%d", len(args)))
+	}
+	where := "WHERE " + strings.Join(conditions, " AND ")
+	var total int
+	if err := r.db.QueryRow(ctx, "SELECT count(*) FROM bookings "+where, args...).Scan(&total); err != nil {
+		return nil, 0, mapErr(err, "bookings not found")
+	}
+	args = append(args, page.Limit(), page.Offset())
+	query := fmt.Sprintf("%s %s ORDER BY start_time DESC LIMIT $%d OFFSET $%d", bookingSelect(), where, len(args)-1, len(args))
+	rows, err := r.db.Query(ctx, query, args...)
+	if err != nil {
+		return nil, 0, mapErr(err, "bookings not found")
+	}
+	defer rows.Close()
+	bookings := []booking.Booking{}
+	for rows.Next() {
+		bk, err := scanBooking(rows)
+		if err != nil {
+			return nil, 0, err
+		}
+		bookings = append(bookings, *bk)
+	}
+	return bookings, total, mapErr(rows.Err(), "bookings not found")
+}
+
+func bookingSelect() string {
+	return `
+		SELECT id, customer_id, business_id, service_id, staff_id::text, start_time, end_time, status, notes, created_at, updated_at, deleted_at
+		FROM bookings`
+}
+
+func scanBooking(row scanner) (*booking.Booking, error) {
+	var bk booking.Booking
+	var staffID sql.NullString
+	var deletedAt sql.NullTime
+	if err := row.Scan(&bk.ID, &bk.CustomerID, &bk.BusinessID, &bk.ServiceID, &staffID, &bk.StartTime, &bk.EndTime, &bk.Status, &bk.Notes, &bk.CreatedAt, &bk.UpdatedAt, &deletedAt); err != nil {
+		return nil, mapErr(err, "booking not found")
+	}
+	bk.StaffID = nullUUIDPtr(staffID)
+	bk.DeletedAt = nullTimePtr(deletedAt)
+	return &bk, nil
+}
+
+type ReviewRepository struct {
+	db *pgxpool.Pool
+}
+
+func NewReviewRepository(db *pgxpool.Pool) *ReviewRepository {
+	return &ReviewRepository{db: db}
+}
+
+func (r *ReviewRepository) Create(ctx context.Context, rv *review.Review) error {
+	query := `
+		INSERT INTO reviews (id, booking_id, business_id, customer_id, rating, comment, image_urls, status, created_at, updated_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`
+	_, err := r.db.Exec(ctx, query, rv.ID, rv.BookingID, rv.BusinessID, rv.CustomerID, rv.Rating, rv.Comment, rv.ImageURLs, rv.Status, rv.CreatedAt, rv.UpdatedAt)
+	return mapErr(err, "review not found")
+}
+
+func (r *ReviewRepository) FindByBookingID(ctx context.Context, bookingID uuid.UUID) (*review.Review, error) {
+	query := reviewSelect() + " WHERE booking_id=$1 AND deleted_at IS NULL"
+	return scanReview(r.db.QueryRow(ctx, query, bookingID))
+}
+
+func (r *ReviewRepository) List(ctx context.Context, filter review.ListFilter) ([]review.Review, int, error) {
+	page := filter.Pagination
+	if page.PerPage == 0 {
+		page = pagination.New(0, 0)
+	}
+	conditions := []string{"deleted_at IS NULL"}
+	args := []any{}
+	if filter.BusinessID != nil {
+		args = append(args, *filter.BusinessID)
+		conditions = append(conditions, fmt.Sprintf("business_id=$%d", len(args)))
+	}
+	if filter.Status != nil {
+		args = append(args, *filter.Status)
+		conditions = append(conditions, fmt.Sprintf("status=$%d", len(args)))
+	}
+	where := "WHERE " + strings.Join(conditions, " AND ")
+	var total int
+	if err := r.db.QueryRow(ctx, "SELECT count(*) FROM reviews "+where, args...).Scan(&total); err != nil {
+		return nil, 0, mapErr(err, "reviews not found")
+	}
+	args = append(args, page.Limit(), page.Offset())
+	query := fmt.Sprintf("%s %s ORDER BY created_at DESC LIMIT $%d OFFSET $%d", reviewSelect(), where, len(args)-1, len(args))
+	rows, err := r.db.Query(ctx, query, args...)
+	if err != nil {
+		return nil, 0, mapErr(err, "reviews not found")
+	}
+	defer rows.Close()
+	reviews := []review.Review{}
+	for rows.Next() {
+		rv, err := scanReview(rows)
+		if err != nil {
+			return nil, 0, err
+		}
+		reviews = append(reviews, *rv)
+	}
+	return reviews, total, mapErr(rows.Err(), "reviews not found")
+}
+
+func (r *ReviewRepository) UpdateStatus(ctx context.Context, id uuid.UUID, status review.Status) error {
+	tag, err := r.db.Exec(ctx, "UPDATE reviews SET status=$2, updated_at=now() WHERE id=$1 AND deleted_at IS NULL", id, status)
+	return execOne(tag, err, "review not found")
+}
+
+func reviewSelect() string {
+	return `
+		SELECT id, booking_id, business_id, customer_id, rating, comment, image_urls, status, created_at, updated_at, deleted_at
+		FROM reviews`
+}
+
+func scanReview(row scanner) (*review.Review, error) {
+	var rv review.Review
+	var deletedAt sql.NullTime
+	if err := row.Scan(&rv.ID, &rv.BookingID, &rv.BusinessID, &rv.CustomerID, &rv.Rating, &rv.Comment, &rv.ImageURLs, &rv.Status, &rv.CreatedAt, &rv.UpdatedAt, &deletedAt); err != nil {
+		return nil, mapErr(err, "review not found")
+	}
+	rv.DeletedAt = nullTimePtr(deletedAt)
+	if rv.ImageURLs == nil {
+		rv.ImageURLs = []string{}
+	}
+	return &rv, nil
+}
+
+type FavoriteRepository struct {
+	db *pgxpool.Pool
+}
+
+func NewFavoriteRepository(db *pgxpool.Pool) *FavoriteRepository {
+	return &FavoriteRepository{db: db}
+}
+
+func (r *FavoriteRepository) Add(ctx context.Context, userID, businessID uuid.UUID) error {
+	_, err := r.db.Exec(ctx, `
+		INSERT INTO favorites (user_id, business_id, created_at)
+		VALUES ($1,$2,now())
+		ON CONFLICT (user_id, business_id) DO NOTHING`, userID, businessID)
+	return mapErr(err, "favorite not found")
+}
+
+func (r *FavoriteRepository) Remove(ctx context.Context, userID, businessID uuid.UUID) error {
+	tag, err := r.db.Exec(ctx, "DELETE FROM favorites WHERE user_id=$1 AND business_id=$2", userID, businessID)
+	return execOne(tag, err, "favorite not found")
+}
+
+func (r *FavoriteRepository) ListByUser(ctx context.Context, userID uuid.UUID, page pagination.Page) ([]favorite.Favorite, int, error) {
+	if page.PerPage == 0 {
+		page = pagination.New(0, 0)
+	}
+	var total int
+	if err := r.db.QueryRow(ctx, "SELECT count(*) FROM favorites WHERE user_id=$1", userID).Scan(&total); err != nil {
+		return nil, 0, mapErr(err, "favorites not found")
+	}
+	query := `
+		SELECT f.user_id, f.business_id, f.created_at,
+			b.id, b.owner_id, b.name, b.description, b.category, b.address, b.latitude, b.longitude,
+			b.phone, b.cover_image_url, b.gallery_image_urls, b.working_hours, b.status,
+			b.average_rating, b.review_count, b.created_at, b.updated_at, b.deleted_at
+		FROM favorites f
+		JOIN businesses b ON b.id = f.business_id AND b.deleted_at IS NULL
+		WHERE f.user_id=$1
+		ORDER BY f.created_at DESC LIMIT $2 OFFSET $3`
+	rows, err := r.db.Query(ctx, query, userID, page.Limit(), page.Offset())
+	if err != nil {
+		return nil, 0, mapErr(err, "favorites not found")
+	}
+	defer rows.Close()
+	favorites := []favorite.Favorite{}
+	for rows.Next() {
+		var fav favorite.Favorite
+		var b business.Business
+		var workingHours []byte
+		var deletedAt sql.NullTime
+		if err := rows.Scan(
+			&fav.UserID, &fav.BusinessID, &fav.CreatedAt,
+			&b.ID, &b.OwnerID, &b.Name, &b.Description, &b.Category, &b.Address, &b.Latitude, &b.Longitude,
+			&b.Phone, &b.CoverImageURL, &b.GalleryImageURLs, &workingHours, &b.Status,
+			&b.AverageRating, &b.ReviewCount, &b.CreatedAt, &b.UpdatedAt, &deletedAt,
+		); err != nil {
+			return nil, 0, mapErr(err, "favorites not found")
+		}
+		b.WorkingHours = decodeWorkingHours(workingHours)
+		b.DeletedAt = nullTimePtr(deletedAt)
+		if b.GalleryImageURLs == nil {
+			b.GalleryImageURLs = []string{}
+		}
+		fav.Business = &b
+		favorites = append(favorites, fav)
+	}
+	return favorites, total, mapErr(rows.Err(), "favorites not found")
+}
+
+type ReferralRepository struct {
+	db *pgxpool.Pool
+}
+
+func NewReferralRepository(db *pgxpool.Pool) *ReferralRepository {
+	return &ReferralRepository{db: db}
+}
+
+func (r *ReferralRepository) Create(ctx context.Context, ref *referral.Referral) error {
+	query := `
+		INSERT INTO referrals (id, sender_user_id, business_id, receiver_name, receiver_contact, message, referral_code, created_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`
+	_, err := r.db.Exec(ctx, query, ref.ID, ref.SenderUserID, ref.BusinessID, ref.ReceiverName, ref.ReceiverContact, ref.Message, ref.ReferralCode, ref.CreatedAt)
+	return mapErr(err, "referral not found")
+}
+
+func (r *ReferralRepository) CodeExists(ctx context.Context, code string) (bool, error) {
+	var exists bool
+	if err := r.db.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM referrals WHERE referral_code=$1)", code).Scan(&exists); err != nil {
+		return false, mapErr(err, "referral not found")
+	}
+	return exists, nil
+}
+
+func (r *ReferralRepository) List(ctx context.Context, page pagination.Page) ([]referral.Referral, int, error) {
+	if page.PerPage == 0 {
+		page = pagination.New(0, 0)
+	}
+	var total int
+	if err := r.db.QueryRow(ctx, "SELECT count(*) FROM referrals").Scan(&total); err != nil {
+		return nil, 0, mapErr(err, "referrals not found")
+	}
+	rows, err := r.db.Query(ctx, `
+		SELECT id, sender_user_id, business_id, receiver_name, receiver_contact, message, referral_code, created_at
+		FROM referrals ORDER BY created_at DESC LIMIT $1 OFFSET $2`, page.Limit(), page.Offset())
+	if err != nil {
+		return nil, 0, mapErr(err, "referrals not found")
+	}
+	defer rows.Close()
+	refs := []referral.Referral{}
+	for rows.Next() {
+		var ref referral.Referral
+		if err := rows.Scan(&ref.ID, &ref.SenderUserID, &ref.BusinessID, &ref.ReceiverName, &ref.ReceiverContact, &ref.Message, &ref.ReferralCode, &ref.CreatedAt); err != nil {
+			return nil, 0, mapErr(err, "referrals not found")
+		}
+		refs = append(refs, ref)
+	}
+	return refs, total, mapErr(rows.Err(), "referrals not found")
+}

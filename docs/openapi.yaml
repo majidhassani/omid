@@ -1,0 +1,682 @@
+openapi: 3.0.3
+info:
+  title: Omid Local Service Booking API
+  version: 1.0.0
+  description: REST API for a smart local service booking marketplace.
+servers:
+  - url: http://localhost:8080
+security:
+  - bearerAuth: []
+paths:
+  /health:
+    get:
+      tags: [Health]
+      security: []
+      summary: Health check
+      responses:
+        "200":
+          description: API is healthy
+          content:
+            application/json:
+              example:
+                success: true
+                message: ok
+                data:
+                  status: healthy
+  /api/v1/auth/register:
+    post:
+      tags: [Authentication]
+      security: []
+      summary: Register a customer, business owner, or staff user
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RegisterRequest"
+            example:
+              username: newowner
+              password: Password123!
+              full_name: New Owner
+              role: BUSINESS_OWNER
+      responses:
+        "201":
+          description: Registered user and access token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthEnvelope"
+  /api/v1/auth/login:
+    post:
+      tags: [Authentication]
+      security: []
+      summary: Login with username and password
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LoginRequest"
+            example:
+              username: customer
+              password: password
+      responses:
+        "200":
+          description: Access token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthEnvelope"
+  /api/v1/auth/me:
+    get:
+      tags: [Authentication]
+      summary: Get current user
+      responses:
+        "200":
+          description: Current user
+          content:
+            application/json:
+              example:
+                success: true
+                message: current user
+                data:
+                  id: 00000000-0000-0000-0000-000000000003
+                  username: customer
+                  full_name: Sample Customer
+                  role: CUSTOMER
+  /api/v1/businesses:
+    get:
+      tags: [Businesses]
+      security: []
+      summary: Search active businesses
+      parameters:
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PerPage"
+        - name: category
+          in: query
+          schema: { type: string }
+        - name: service_type
+          in: query
+          schema: { type: string }
+        - name: lat
+          in: query
+          schema: { type: number, format: double }
+        - name: lng
+          in: query
+          schema: { type: number, format: double }
+        - name: radius_km
+          in: query
+          schema: { type: number, format: double }
+        - name: rating
+          in: query
+          schema: { type: number, format: double }
+        - name: open_now
+          in: query
+          schema: { type: boolean }
+        - name: sort
+          in: query
+          schema: { type: string, enum: [rating, name, distance] }
+      responses:
+        "200":
+          description: Paginated businesses
+          content:
+            application/json:
+              example:
+                success: true
+                message: businesses
+                data:
+                  items:
+                    - id: 10000000-0000-0000-0000-000000000001
+                      name: Omid Barber Studio
+                      category: barber
+                      average_rating: 5
+                meta:
+                  page: 1
+                  per_page: 20
+                  total: 1
+                  total_pages: 1
+    post:
+      tags: [Businesses]
+      summary: Create a business profile
+      description: Requires BUSINESS_OWNER or ADMIN.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateBusinessRequest"
+            example:
+              name: Omid Barber Studio
+              description: Neighborhood grooming studio.
+              category: barber
+              address: 123 Local Street
+              latitude: 35.7219
+              longitude: 51.3347
+              phone: "+982100000000"
+              cover_image_url: https://example.com/cover.jpg
+              gallery_image_urls:
+                - https://example.com/inside.jpg
+      responses:
+        "201":
+          description: Business created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BusinessEnvelope"
+  /api/v1/businesses/{business_id}:
+    parameters:
+      - $ref: "#/components/parameters/BusinessID"
+    get:
+      tags: [Businesses]
+      security: []
+      summary: Get business details with services and staff
+      responses:
+        "200":
+          description: Business details
+          content:
+            application/json:
+              example:
+                success: true
+                message: business details
+                data:
+                  business:
+                    id: 10000000-0000-0000-0000-000000000001
+                    name: Omid Barber Studio
+                  services: []
+                  staff: []
+    patch:
+      tags: [Businesses]
+      summary: Update a business profile
+      description: Requires owner of the business or ADMIN. Only ADMIN can change status.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateBusinessRequest"
+            example:
+              description: Updated profile text
+              status: ACTIVE
+      responses:
+        "200":
+          description: Business updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BusinessEnvelope"
+  /api/v1/businesses/{business_id}/services:
+    parameters:
+      - $ref: "#/components/parameters/BusinessID"
+    get:
+      tags: [Services]
+      security: []
+      summary: List active services for a business
+      responses:
+        "200":
+          description: Services
+          content:
+            application/json:
+              example:
+                success: true
+                message: services
+                data:
+                  items:
+                    - id: 20000000-0000-0000-0000-000000000001
+                      name: Classic Haircut
+                      duration_minutes: 45
+                      price_cents: 1500000
+    post:
+      tags: [Services]
+      summary: Create a service
+      description: Requires owner of the business or ADMIN.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateServiceRequest"
+            example:
+              name: Classic Haircut
+              description: Clean cut and style.
+              duration_minutes: 45
+              price_cents: 1500000
+      responses:
+        "201":
+          description: Service created
+  /api/v1/businesses/{business_id}/staff:
+    parameters:
+      - $ref: "#/components/parameters/BusinessID"
+    get:
+      tags: [Staff]
+      security: []
+      summary: List active staff for a business
+      responses:
+        "200":
+          description: Staff members
+    post:
+      tags: [Staff]
+      summary: Create a staff member
+      description: Requires owner of the business or ADMIN.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateStaffRequest"
+            example:
+              user_id: 00000000-0000-0000-0000-000000000004
+              name: Sam Stylist
+              bio: Senior barber.
+              assigned_service_ids:
+                - 20000000-0000-0000-0000-000000000001
+      responses:
+        "201":
+          description: Staff member created
+  /api/v1/businesses/{business_id}/slots:
+    parameters:
+      - $ref: "#/components/parameters/BusinessID"
+    get:
+      tags: [Bookings]
+      security: []
+      summary: View available booking slots
+      parameters:
+        - name: service_id
+          in: query
+          required: true
+          schema: { type: string, format: uuid }
+        - name: staff_id
+          in: query
+          schema: { type: string, format: uuid }
+        - name: date
+          in: query
+          schema: { type: string, format: date }
+      responses:
+        "200":
+          description: Available slots
+          content:
+            application/json:
+              example:
+                success: true
+                message: available slots
+                data:
+                  items:
+                    - start_time: "2026-07-01T09:00:00Z"
+                      end_time: "2026-07-01T09:45:00Z"
+                      staff_id: 30000000-0000-0000-0000-000000000001
+  /api/v1/bookings:
+    post:
+      tags: [Bookings]
+      summary: Create a booking
+      description: Requires CUSTOMER. Staff double-booking is rejected.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateBookingRequest"
+            example:
+              business_id: 10000000-0000-0000-0000-000000000001
+              service_id: 20000000-0000-0000-0000-000000000001
+              staff_id: 30000000-0000-0000-0000-000000000001
+              start_time: "2026-07-01T10:00:00Z"
+              notes: Please keep it short.
+      responses:
+        "201":
+          description: Booking created
+        "409":
+          description: Staff member already has an overlapping booking
+  /api/v1/bookings/me:
+    get:
+      tags: [Bookings]
+      summary: List current customer's bookings
+      parameters:
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PerPage"
+      responses:
+        "200":
+          description: Customer bookings
+  /api/v1/bookings/{booking_id}/cancel:
+    patch:
+      tags: [Bookings]
+      summary: Cancel a booking
+      parameters:
+        - $ref: "#/components/parameters/BookingID"
+      responses:
+        "200":
+          description: Booking cancelled
+  /api/v1/businesses/{business_id}/bookings:
+    get:
+      tags: [Bookings]
+      summary: List bookings for a business
+      description: Requires business owner for that business or ADMIN.
+      parameters:
+        - $ref: "#/components/parameters/BusinessID"
+        - $ref: "#/components/parameters/From"
+        - $ref: "#/components/parameters/To"
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PerPage"
+      responses:
+        "200":
+          description: Business bookings
+  /api/v1/staff/{staff_id}/bookings:
+    get:
+      tags: [Bookings]
+      summary: List bookings for a staff member
+      description: Requires assigned STAFF user or ADMIN.
+      parameters:
+        - name: staff_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - $ref: "#/components/parameters/From"
+        - $ref: "#/components/parameters/To"
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PerPage"
+      responses:
+        "200":
+          description: Staff bookings
+  /api/v1/reviews:
+    post:
+      tags: [Reviews]
+      summary: Create a review for a completed booking
+      description: Requires CUSTOMER.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateReviewRequest"
+            example:
+              booking_id: 40000000-0000-0000-0000-000000000001
+              rating: 5
+              comment: Great service.
+              image_urls: []
+      responses:
+        "201":
+          description: Review created
+  /api/v1/businesses/{business_id}/reviews:
+    get:
+      tags: [Reviews]
+      security: []
+      summary: List visible reviews for a business
+      parameters:
+        - $ref: "#/components/parameters/BusinessID"
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PerPage"
+      responses:
+        "200":
+          description: Business reviews
+  /api/v1/favorites:
+    get:
+      tags: [Favorites]
+      summary: List current customer's favorite businesses
+      responses:
+        "200":
+          description: Favorites
+  /api/v1/favorites/{business_id}:
+    post:
+      tags: [Favorites]
+      summary: Favorite a business
+      parameters:
+        - $ref: "#/components/parameters/BusinessID"
+      responses:
+        "200":
+          description: Favorite added
+    delete:
+      tags: [Favorites]
+      summary: Remove a favorite
+      parameters:
+        - $ref: "#/components/parameters/BusinessID"
+      responses:
+        "200":
+          description: Favorite removed
+  /api/v1/referrals:
+    post:
+      tags: [Referrals]
+      summary: Recommend a business to a friend
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateReferralRequest"
+            example:
+              business_id: 10000000-0000-0000-0000-000000000001
+              receiver_name: Alex
+              receiver_contact: alex@example.com
+              message: Try this place.
+      responses:
+        "201":
+          description: Referral created
+  /api/v1/admin/users:
+    get:
+      tags: [Admin]
+      summary: Admin list users
+      parameters:
+        - name: role
+          in: query
+          schema: { type: string, enum: [CUSTOMER, BUSINESS_OWNER, STAFF, ADMIN] }
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PerPage"
+      responses:
+        "200":
+          description: Users
+  /api/v1/admin/businesses:
+    get:
+      tags: [Admin]
+      summary: Admin list businesses
+      responses:
+        "200":
+          description: Businesses
+  /api/v1/admin/businesses/{business_id}/status:
+    patch:
+      tags: [Admin]
+      summary: Admin activate or deactivate a business
+      parameters:
+        - $ref: "#/components/parameters/BusinessID"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            example:
+              status: ACTIVE
+      responses:
+        "200":
+          description: Business status updated
+  /api/v1/admin/bookings:
+    get:
+      tags: [Admin]
+      summary: Admin list bookings
+      parameters:
+        - $ref: "#/components/parameters/From"
+        - $ref: "#/components/parameters/To"
+      responses:
+        "200":
+          description: Bookings
+  /api/v1/admin/reviews:
+    get:
+      tags: [Admin]
+      summary: Admin list reviews
+      responses:
+        "200":
+          description: Reviews
+  /api/v1/admin/reviews/{review_id}/status:
+    patch:
+      tags: [Admin]
+      summary: Admin moderate a review
+      parameters:
+        - name: review_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            example:
+              status: HIDDEN
+      responses:
+        "200":
+          description: Review status updated
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  parameters:
+    BusinessID:
+      name: business_id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    BookingID:
+      name: booking_id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    Page:
+      name: page
+      in: query
+      schema: { type: integer, minimum: 1, default: 1 }
+    PerPage:
+      name: per_page
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+    From:
+      name: from
+      in: query
+      schema: { type: string, description: RFC3339 or YYYY-MM-DD }
+    To:
+      name: to
+      in: query
+      schema: { type: string, description: RFC3339 or YYYY-MM-DD }
+  schemas:
+    Envelope:
+      type: object
+      properties:
+        success: { type: boolean }
+        message: { type: string }
+        data: { type: object }
+        errors:
+          type: array
+          items: { type: object }
+        meta: { type: object }
+    RegisterRequest:
+      type: object
+      required: [username, password]
+      properties:
+        username: { type: string, example: customer2 }
+        password: { type: string, format: password, example: Password123! }
+        full_name: { type: string, example: Customer Two }
+        role: { type: string, enum: [CUSTOMER, BUSINESS_OWNER, STAFF] }
+    LoginRequest:
+      type: object
+      required: [username, password]
+      properties:
+        username: { type: string, example: customer }
+        password: { type: string, format: password, example: password }
+    AuthEnvelope:
+      allOf:
+        - $ref: "#/components/schemas/Envelope"
+      example:
+        success: true
+        message: logged in
+        data:
+          access_token: eyJhbGciOiJIUzI1NiIs...
+          user:
+            id: 00000000-0000-0000-0000-000000000003
+            username: customer
+            role: CUSTOMER
+    WorkingPeriod:
+      type: object
+      properties:
+        weekday: { type: integer, minimum: 0, maximum: 6 }
+        open: { type: string, example: "09:00" }
+        close: { type: string, example: "17:00" }
+        closed: { type: boolean }
+    CreateBusinessRequest:
+      type: object
+      required: [name, category, latitude, longitude]
+      properties:
+        owner_id: { type: string, format: uuid }
+        name: { type: string }
+        description: { type: string }
+        category: { type: string }
+        address: { type: string }
+        latitude: { type: number, format: double }
+        longitude: { type: number, format: double }
+        phone: { type: string }
+        cover_image_url: { type: string }
+        gallery_image_urls:
+          type: array
+          items: { type: string }
+        working_hours:
+          type: array
+          items:
+            $ref: "#/components/schemas/WorkingPeriod"
+    UpdateBusinessRequest:
+      allOf:
+        - $ref: "#/components/schemas/CreateBusinessRequest"
+      properties:
+        status: { type: string, enum: [PENDING, ACTIVE, INACTIVE] }
+    BusinessEnvelope:
+      allOf:
+        - $ref: "#/components/schemas/Envelope"
+      example:
+        success: true
+        message: business created
+        data:
+          id: 10000000-0000-0000-0000-000000000001
+          name: Omid Barber Studio
+          status: PENDING
+    CreateServiceRequest:
+      type: object
+      required: [name, duration_minutes]
+      properties:
+        name: { type: string }
+        description: { type: string }
+        duration_minutes: { type: integer, example: 45 }
+        price_cents: { type: integer, format: int64, example: 1500000 }
+        active: { type: boolean }
+    CreateStaffRequest:
+      type: object
+      required: [name]
+      properties:
+        user_id: { type: string, format: uuid }
+        name: { type: string }
+        bio: { type: string }
+        assigned_service_ids:
+          type: array
+          items: { type: string, format: uuid }
+        working_hours:
+          type: array
+          items:
+            $ref: "#/components/schemas/WorkingPeriod"
+    CreateBookingRequest:
+      type: object
+      required: [business_id, service_id, start_time]
+      properties:
+        business_id: { type: string, format: uuid }
+        service_id: { type: string, format: uuid }
+        staff_id: { type: string, format: uuid }
+        start_time: { type: string, format: date-time }
+        notes: { type: string }
+    CreateReviewRequest:
+      type: object
+      required: [booking_id, rating]
+      properties:
+        booking_id: { type: string, format: uuid }
+        rating: { type: integer, minimum: 1, maximum: 5 }
+        comment: { type: string }
+        image_urls:
+          type: array
+          items: { type: string }
+    CreateReferralRequest:
+      type: object
+      required: [business_id]
+      properties:
+        business_id: { type: string, format: uuid }
+        receiver_name: { type: string }
+        receiver_contact: { type: string }
+        message: { type: string }

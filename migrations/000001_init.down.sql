@@ -1,0 +1,10 @@
+DROP TABLE IF EXISTS referrals;
+DROP TABLE IF EXISTS favorites;
+DROP TABLE IF EXISTS reviews;
+ALTER TABLE IF EXISTS bookings DROP CONSTRAINT IF EXISTS bookings_staff_no_overlap;
+DROP TABLE IF EXISTS bookings;
+DROP TABLE IF EXISTS staff_services;
+DROP TABLE IF EXISTS staff_members;
+DROP TABLE IF EXISTS services;
+DROP TABLE IF EXISTS businesses;
+DROP TABLE IF EXISTS users;

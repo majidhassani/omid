@@ -1,0 +1,180 @@
+package application
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/majid/omid-booking/internal/domain/booking"
+	"github.com/majid/omid-booking/internal/domain/business"
+	"github.com/majid/omid-booking/internal/domain/service"
+	"github.com/majid/omid-booking/internal/domain/staff"
+	"github.com/majid/omid-booking/internal/shared/apperror"
+	"github.com/majid/omid-booking/internal/shared/pagination"
+)
+
+func TestBookingServiceRejectsStaffConflict(t *testing.T) {
+	ctx := context.Background()
+	businessID := uuid.New()
+	serviceID := uuid.New()
+	staffID := uuid.New()
+	customerID := uuid.New()
+
+	businesses := &fakeBusinessRepo{items: map[uuid.UUID]*business.Business{
+		businessID: {ID: businessID, OwnerID: uuid.New(), Status: business.StatusActive},
+	}}
+	services := &fakeServiceRepo{items: map[uuid.UUID]*service.Service{
+		serviceID: {ID: serviceID, BusinessID: businessID, DurationMinutes: 45, Active: true},
+	}}
+	staffRepo := &fakeStaffRepo{items: map[uuid.UUID]*staff.StaffMember{
+		staffID: {ID: staffID, BusinessID: businessID, Active: true, AssignedServiceIDs: []uuid.UUID{serviceID}},
+	}}
+	bookings := &fakeBookingRepo{conflict: true}
+
+	svc := NewBookingService(businesses, services, staffRepo, bookings)
+	_, err := svc.CreateBooking(ctx, customerID, CreateBookingInput{
+		BusinessID: businessID,
+		ServiceID:  serviceID,
+		StaffID:    &staffID,
+		StartTime:  time.Date(2026, 7, 1, 10, 0, 0, 0, time.UTC),
+	})
+	if apperror.KindOf(err) != apperror.Conflict {
+		t.Fatalf("expected conflict, got %v", err)
+	}
+	if bookings.created != nil {
+		t.Fatal("booking should not be persisted when conflict exists")
+	}
+}
+
+func TestBookingServiceCreatesBooking(t *testing.T) {
+	ctx := context.Background()
+	businessID := uuid.New()
+	serviceID := uuid.New()
+	staffID := uuid.New()
+	customerID := uuid.New()
+
+	bookings := &fakeBookingRepo{}
+	svc := NewBookingService(
+		&fakeBusinessRepo{items: map[uuid.UUID]*business.Business{businessID: {ID: businessID, Status: business.StatusActive}}},
+		&fakeServiceRepo{items: map[uuid.UUID]*service.Service{serviceID: {ID: serviceID, BusinessID: businessID, DurationMinutes: 45, Active: true}}},
+		&fakeStaffRepo{items: map[uuid.UUID]*staff.StaffMember{staffID: {ID: staffID, BusinessID: businessID, Active: true, AssignedServiceIDs: []uuid.UUID{serviceID}}}},
+		bookings,
+	)
+	created, err := svc.CreateBooking(ctx, customerID, CreateBookingInput{
+		BusinessID: businessID,
+		ServiceID:  serviceID,
+		StaffID:    &staffID,
+		StartTime:  time.Date(2026, 7, 1, 10, 0, 0, 0, time.UTC),
+	})
+	if err != nil {
+		t.Fatalf("create booking: %v", err)
+	}
+	if created.EndTime.Sub(created.StartTime) != 45*time.Minute {
+		t.Fatalf("expected service duration to drive end time, got %s", created.EndTime.Sub(created.StartTime))
+	}
+	if bookings.created == nil {
+		t.Fatal("expected booking to be persisted")
+	}
+}
+
+type fakeBusinessRepo struct {
+	items         map[uuid.UUID]*business.Business
+	ratingUpdated bool
+}
+
+func (r *fakeBusinessRepo) Create(ctx context.Context, b *business.Business) error {
+	r.items[b.ID] = b
+	return nil
+}
+
+func (r *fakeBusinessRepo) Update(ctx context.Context, b *business.Business) error {
+	r.items[b.ID] = b
+	return nil
+}
+
+func (r *fakeBusinessRepo) FindByID(ctx context.Context, id uuid.UUID) (*business.Business, error) {
+	b, ok := r.items[id]
+	if !ok {
+		return nil, apperror.New(apperror.NotFound, "business not found")
+	}
+	return b, nil
+}
+
+func (r *fakeBusinessRepo) Search(ctx context.Context, filter business.SearchFilter) ([]business.Business, int, error) {
+	return nil, 0, nil
+}
+
+func (r *fakeBusinessRepo) ListAdmin(ctx context.Context, page pagination.Page) ([]business.Business, int, error) {
+	return nil, 0, nil
+}
+
+func (r *fakeBusinessRepo) UpdateStatus(ctx context.Context, id uuid.UUID, status business.Status) error {
+	return nil
+}
+
+func (r *fakeBusinessRepo) UpdateRatingSummary(ctx context.Context, id uuid.UUID) error {
+	r.ratingUpdated = true
+	return nil
+}
+
+type fakeServiceRepo struct {
+	items map[uuid.UUID]*service.Service
+}
+
+func (r *fakeServiceRepo) Create(ctx context.Context, svc *service.Service) error { return nil }
+func (r *fakeServiceRepo) Update(ctx context.Context, svc *service.Service) error { return nil }
+func (r *fakeServiceRepo) FindByID(ctx context.Context, id uuid.UUID) (*service.Service, error) {
+	svc, ok := r.items[id]
+	if !ok {
+		return nil, apperror.New(apperror.NotFound, "service not found")
+	}
+	return svc, nil
+}
+func (r *fakeServiceRepo) ListByBusiness(ctx context.Context, businessID uuid.UUID, activeOnly bool) ([]service.Service, error) {
+	return nil, nil
+}
+
+type fakeStaffRepo struct {
+	items map[uuid.UUID]*staff.StaffMember
+}
+
+func (r *fakeStaffRepo) Create(ctx context.Context, member *staff.StaffMember) error { return nil }
+func (r *fakeStaffRepo) Update(ctx context.Context, member *staff.StaffMember) error { return nil }
+func (r *fakeStaffRepo) FindByID(ctx context.Context, id uuid.UUID) (*staff.StaffMember, error) {
+	member, ok := r.items[id]
+	if !ok {
+		return nil, apperror.New(apperror.NotFound, "staff not found")
+	}
+	return member, nil
+}
+func (r *fakeStaffRepo) ListByBusiness(ctx context.Context, businessID uuid.UUID, activeOnly bool) ([]staff.StaffMember, error) {
+	return nil, nil
+}
+
+type fakeBookingRepo struct {
+	conflict bool
+	created  *booking.Booking
+	items    map[uuid.UUID]*booking.Booking
+}
+
+func (r *fakeBookingRepo) Create(ctx context.Context, bk *booking.Booking) error {
+	r.created = bk
+	return nil
+}
+func (r *fakeBookingRepo) FindByID(ctx context.Context, id uuid.UUID) (*booking.Booking, error) {
+	bk, ok := r.items[id]
+	if !ok {
+		return nil, apperror.New(apperror.NotFound, "booking not found")
+	}
+	return bk, nil
+}
+func (r *fakeBookingRepo) UpdateStatus(ctx context.Context, id uuid.UUID, status booking.Status) error {
+	return nil
+}
+func (r *fakeBookingRepo) HasStaffConflict(ctx context.Context, staffID uuid.UUID, start, end time.Time, excludeBookingID *uuid.UUID) (bool, error) {
+	return r.conflict, nil
+}
+func (r *fakeBookingRepo) List(ctx context.Context, filter booking.ListFilter) ([]booking.Booking, int, error) {
+	return nil, 0, nil
+}
