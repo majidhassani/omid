@@ -1,0 +1,83 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: Build & Test
+    runs-on: self-hosted
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build
+        run: go build ./...
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: go test ./...
+
+  deploy:
+    name: Deploy to server
+    needs: test
+    runs-on: self-hosted
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Check required secrets
+        run: |
+          if [ -z "${{ secrets.JWT_SECRET }}" ]; then
+            echo "::error::JWT_SECRET secret is not set in the repository settings"
+            exit 1
+          fi
+
+      - name: Write production .env
+        run: |
+          cat > .env <<EOF
+          APP_ENV=production
+          HTTP_PORT=8080
+          JWT_SECRET=${{ secrets.JWT_SECRET }}
+          JWT_ISSUER=omid-booking
+          ACCESS_TOKEN_TTL=24h
+          CORS_ALLOWED_ORIGINS=${{ vars.CORS_ALLOWED_ORIGINS != '' && vars.CORS_ALLOWED_ORIGINS || 'http://185.231.182.46:8080' }}
+          POSTGRES_DB=booking
+          POSTGRES_USER=booking
+          POSTGRES_PASSWORD=booking
+          EOF
+
+      - name: Deploy with Docker Compose
+        run: |
+          docker compose up -d --build --remove-orphans postgres migrate backend
+          docker compose ps
+
+      - name: Health check
+        run: |
+          for i in $(seq 1 30); do
+            if curl -fsS http://localhost:8080/health > /dev/null; then
+              echo "API is healthy: http://185.231.182.46:8080"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "::error::Health check failed after 60s"
+          docker compose logs --tail 100 backend
+          exit 1
+
+      - name: Prune old images
+        if: success()
+        run: docker image prune -f

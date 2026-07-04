@@ -26,7 +26,7 @@ func (h handler) health(c *gin.Context) {
 
 type registerRequest struct {
 	Username string `json:"username" binding:"required,min=3,max=80"`
-	Password string `json:"password" binding:"required,min=8,max=128"`
+	Password string `json:"password" binding:"required,min=8,max=72"`
 	FullName string `json:"full_name" binding:"max=120"`
 	Role     string `json:"role" binding:"omitempty,oneof=CUSTOMER BUSINESS_OWNER STAFF"`
 }

@@ -14,6 +14,16 @@ import (
 	"github.com/majid/omid-booking/internal/shared/pagination"
 )
 
+func nextMondayAt(hour int) time.Time {
+	now := time.Now().UTC()
+	daysAhead := (int(time.Monday) - int(now.Weekday()) + 7) % 7
+	if daysAhead == 0 {
+		daysAhead = 7
+	}
+	d := now.AddDate(0, 0, daysAhead)
+	return time.Date(d.Year(), d.Month(), d.Day(), hour, 0, 0, 0, time.UTC)
+}
+
 func TestBookingServiceRejectsStaffConflict(t *testing.T) {
 	ctx := context.Background()
 	businessID := uuid.New()
@@ -37,7 +47,7 @@ func TestBookingServiceRejectsStaffConflict(t *testing.T) {
 		BusinessID: businessID,
 		ServiceID:  serviceID,
 		StaffID:    &staffID,
-		StartTime:  time.Date(2026, 7, 1, 10, 0, 0, 0, time.UTC),
+		StartTime:  nextMondayAt(10),
 	})
 	if apperror.KindOf(err) != apperror.Conflict {
 		t.Fatalf("expected conflict, got %v", err)
@@ -65,7 +75,7 @@ func TestBookingServiceCreatesBooking(t *testing.T) {
 		BusinessID: businessID,
 		ServiceID:  serviceID,
 		StaffID:    &staffID,
-		StartTime:  time.Date(2026, 7, 1, 10, 0, 0, 0, time.UTC),
+		StartTime:  nextMondayAt(10),
 	})
 	if err != nil {
 		t.Fatalf("create booking: %v", err)
@@ -75,6 +85,58 @@ func TestBookingServiceCreatesBooking(t *testing.T) {
 	}
 	if bookings.created == nil {
 		t.Fatal("expected booking to be persisted")
+	}
+}
+
+func TestBookingServiceRejectsPastStartTime(t *testing.T) {
+	ctx := context.Background()
+	businessID := uuid.New()
+	serviceID := uuid.New()
+	customerID := uuid.New()
+
+	bookings := &fakeBookingRepo{}
+	svc := NewBookingService(
+		&fakeBusinessRepo{items: map[uuid.UUID]*business.Business{businessID: {ID: businessID, Status: business.StatusActive}}},
+		&fakeServiceRepo{items: map[uuid.UUID]*service.Service{serviceID: {ID: serviceID, BusinessID: businessID, DurationMinutes: 45, Active: true}}},
+		&fakeStaffRepo{},
+		bookings,
+	)
+	_, err := svc.CreateBooking(ctx, customerID, CreateBookingInput{
+		BusinessID: businessID,
+		ServiceID:  serviceID,
+		StartTime:  time.Now().UTC().Add(-time.Hour),
+	})
+	if apperror.KindOf(err) != apperror.Invalid {
+		t.Fatalf("expected invalid error for past booking, got %v", err)
+	}
+	if bookings.created != nil {
+		t.Fatal("past booking should not be persisted")
+	}
+}
+
+func TestBookingServiceRejectsOutsideWorkingHours(t *testing.T) {
+	ctx := context.Background()
+	businessID := uuid.New()
+	serviceID := uuid.New()
+	customerID := uuid.New()
+
+	bookings := &fakeBookingRepo{}
+	svc := NewBookingService(
+		&fakeBusinessRepo{items: map[uuid.UUID]*business.Business{businessID: {ID: businessID, Status: business.StatusActive}}},
+		&fakeServiceRepo{items: map[uuid.UUID]*service.Service{serviceID: {ID: serviceID, BusinessID: businessID, DurationMinutes: 45, Active: true}}},
+		&fakeStaffRepo{},
+		bookings,
+	)
+	_, err := svc.CreateBooking(ctx, customerID, CreateBookingInput{
+		BusinessID: businessID,
+		ServiceID:  serviceID,
+		StartTime:  nextMondayAt(3),
+	})
+	if apperror.KindOf(err) != apperror.Invalid {
+		t.Fatalf("expected invalid error for out-of-hours booking, got %v", err)
+	}
+	if bookings.created != nil {
+		t.Fatal("out-of-hours booking should not be persisted")
 	}
 }
 

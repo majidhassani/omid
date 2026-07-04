@@ -47,6 +47,7 @@ func fail(c *gin.Context, err error) {
 	message := apperror.MessageOf(err)
 	if status == http.StatusInternalServerError {
 		message = "unexpected error"
+		_ = c.Error(err)
 	}
 	c.JSON(status, Envelope{
 		Success: false,

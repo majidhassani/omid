@@ -35,14 +35,19 @@ func loggerMiddleware(log *zap.Logger) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		start := time.Now()
 		c.Next()
-		log.Info("http request",
+		fields := []zap.Field{
 			zap.String("request_id", requestID(c)),
 			zap.String("method", c.Request.Method),
 			zap.String("path", c.FullPath()),
 			zap.Int("status", c.Writer.Status()),
 			zap.Duration("latency", time.Since(start)),
 			zap.String("client_ip", c.ClientIP()),
-		)
+		}
+		if len(c.Errors) > 0 {
+			log.Error("http request", append(fields, zap.Strings("errors", c.Errors.Errors()))...)
+			return
+		}
+		log.Info("http request", fields...)
 	}
 }
 
