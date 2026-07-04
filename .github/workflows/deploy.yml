@@ -9,7 +9,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  GOPROXY: https://goproxy.io,direct
+  GOPROXY: https://goproxy.cn,https://goproxy.io,direct
 
 jobs:
   test:

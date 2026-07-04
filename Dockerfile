@@ -1,7 +1,7 @@
 FROM golang:1.23-alpine AS build
 
 # proxy.golang.org is unreachable from some regions; override at build time if needed
-ARG GOPROXY=https://goproxy.io,direct
+ARG GOPROXY=https://goproxy.cn,https://goproxy.io,direct
 ENV GOPROXY=${GOPROXY}
 
 WORKDIR /src
