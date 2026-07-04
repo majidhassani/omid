@@ -44,6 +44,10 @@ func mapErr(err error, notFoundMessage string) error {
 			return apperror.New(apperror.Conflict, "resource already exists")
 		case "23P01":
 			return apperror.New(apperror.Conflict, "booking conflicts with an existing booking")
+		case "23503":
+			return apperror.New(apperror.Invalid, "referenced resource does not exist")
+		case "23502", "23514":
+			return apperror.New(apperror.Invalid, "invalid or missing field value")
 		}
 	}
 	return apperror.Wrap(apperror.Internal, "database operation failed", err)

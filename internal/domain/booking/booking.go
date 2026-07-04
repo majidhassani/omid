@@ -58,6 +58,9 @@ func New(customerID, businessID, serviceID uuid.UUID, staffID *uuid.UUID, start 
 		return nil, err
 	}
 	now := time.Now().UTC()
+	if !start.After(now) {
+		return nil, apperror.New(apperror.Invalid, "booking start time must be in the future")
+	}
 	return &Booking{
 		ID:         uuid.New(),
 		CustomerID: customerID,

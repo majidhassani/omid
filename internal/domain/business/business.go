@@ -66,19 +66,20 @@ func New(ownerID uuid.UUID, name, description, category, address string, lat, ln
 	}
 	now := time.Now().UTC()
 	return &Business{
-		ID:           uuid.New(),
-		OwnerID:      ownerID,
-		Name:         name,
-		Description:  strings.TrimSpace(description),
-		Category:     category,
-		Address:      strings.TrimSpace(address),
-		Latitude:     lat,
-		Longitude:    lng,
-		Phone:        strings.TrimSpace(phone),
-		WorkingHours: common.DefaultWorkingHours(),
-		Status:       StatusPending,
-		CreatedAt:    now,
-		UpdatedAt:    now,
+		ID:               uuid.New(),
+		OwnerID:          ownerID,
+		Name:             name,
+		Description:      strings.TrimSpace(description),
+		Category:         category,
+		Address:          strings.TrimSpace(address),
+		Latitude:         lat,
+		Longitude:        lng,
+		Phone:            strings.TrimSpace(phone),
+		GalleryImageURLs: []string{},
+		WorkingHours:     common.DefaultWorkingHours(),
+		Status:           StatusPending,
+		CreatedAt:        now,
+		UpdatedAt:        now,
 	}, nil
 }
 

@@ -90,6 +90,9 @@ func (s *AuthService) Register(ctx context.Context, input RegisterInput) (*AuthR
 	if len(input.Password) < 8 {
 		return nil, apperror.New(apperror.Invalid, "password must be at least 8 characters")
 	}
+	if len(input.Password) > 72 {
+		return nil, apperror.New(apperror.Invalid, "password must be at most 72 characters")
+	}
 	if input.Role == "" {
 		input.Role = user.RoleCustomer
 	}
@@ -119,7 +122,7 @@ func (s *AuthService) Register(ctx context.Context, input RegisterInput) (*AuthR
 }
 
 func (s *AuthService) Login(ctx context.Context, input LoginInput) (*AuthResult, error) {
-	u, err := s.users.FindByUsername(ctx, input.Username)
+	u, err := s.users.FindByUsername(ctx, strings.TrimSpace(input.Username))
 	if err != nil {
 		return nil, apperror.New(apperror.Unauthenticated, "invalid username or password")
 	}
@@ -216,7 +219,9 @@ func (s *BusinessService) CreateBusiness(ctx context.Context, actorID uuid.UUID,
 		return nil, err
 	}
 	b.CoverImageURL = strings.TrimSpace(input.CoverImageURL)
-	b.GalleryImageURLs = input.GalleryImageURLs
+	if input.GalleryImageURLs != nil {
+		b.GalleryImageURLs = input.GalleryImageURLs
+	}
 	if len(input.WorkingHours) > 0 {
 		b.WorkingHours = input.WorkingHours
 	}
@@ -367,14 +372,20 @@ func (s *BusinessService) AvailableSlots(ctx context.Context, businessID, servic
 			return nil, err
 		}
 	}
+	slots := []Slot{}
+	now := time.Now().UTC()
 	if len(staffCandidates) == 0 {
 		open, closeAt, err := common.BoundsForDate(b.WorkingHours, date, time.UTC)
 		if err != nil {
-			return nil, err
+			return slots, nil
 		}
-		return generateSlots(open, closeAt, svc.DurationMinutes, nil, nil), nil
+		for _, slot := range generateSlots(open, closeAt, svc.DurationMinutes, nil, nil) {
+			if slot.StartTime.After(now) {
+				slots = append(slots, slot)
+			}
+		}
+		return slots, nil
 	}
-	var slots []Slot
 	for _, member := range staffCandidates {
 		if member.BusinessID != businessID || !member.Active || !member.CanPerform(serviceID) {
 			continue
@@ -388,7 +399,11 @@ func (s *BusinessService) AvailableSlots(ctx context.Context, businessID, servic
 			conflict, err := s.bookings.HasStaffConflict(ctx, member.ID, start, end, nil)
 			return err != nil || conflict
 		})
-		slots = append(slots, candidateSlots...)
+		for _, slot := range candidateSlots {
+			if slot.StartTime.After(now) {
+				slots = append(slots, slot)
+			}
+		}
 	}
 	return slots, nil
 }
@@ -456,6 +471,7 @@ func (s *BookingService) CreateBooking(ctx context.Context, customerID uuid.UUID
 	if svc.BusinessID != input.BusinessID || !svc.Active {
 		return nil, apperror.New(apperror.Invalid, "service is not available for this business")
 	}
+	workingHours := b.WorkingHours
 	if input.StaffID != nil {
 		member, err := s.staff.FindByID(ctx, *input.StaffID)
 		if err != nil {
@@ -467,10 +483,18 @@ func (s *BookingService) CreateBooking(ctx context.Context, customerID uuid.UUID
 		if !member.CanPerform(input.ServiceID) {
 			return nil, apperror.New(apperror.Invalid, "staff member is not assigned to this service")
 		}
+		workingHours = member.WorkingHours
 	}
 	newBooking, err := booking.New(customerID, input.BusinessID, input.ServiceID, input.StaffID, input.StartTime, svc.DurationMinutes, input.Notes)
 	if err != nil {
 		return nil, err
+	}
+	open, closeAt, err := common.BoundsForDate(workingHours, newBooking.StartTime, time.UTC)
+	if err != nil {
+		return nil, err
+	}
+	if newBooking.StartTime.Before(open) || newBooking.EndTime.After(closeAt) {
+		return nil, apperror.New(apperror.Invalid, "booking time is outside working hours")
 	}
 	if input.StaffID != nil {
 		conflict, err := s.bookings.HasStaffConflict(ctx, *input.StaffID, newBooking.StartTime, newBooking.EndTime, nil)

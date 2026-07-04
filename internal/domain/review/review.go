@@ -45,6 +45,9 @@ func New(b booking.Booking, customerID uuid.UUID, rating int, comment string, im
 	if rating < 1 || rating > 5 {
 		return nil, apperror.New(apperror.Invalid, "rating must be between 1 and 5")
 	}
+	if imageURLs == nil {
+		imageURLs = []string{}
+	}
 	now := time.Now().UTC()
 	return &Review{
 		ID:         uuid.New(),
