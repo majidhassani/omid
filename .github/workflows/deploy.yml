@@ -8,6 +8,9 @@ concurrency:
   group: deploy-production
   cancel-in-progress: false
 
+env:
+  GOPROXY: https://goproxy.cn,https://goproxy.io,direct
+
 jobs:
   test:
     name: Build & Test
