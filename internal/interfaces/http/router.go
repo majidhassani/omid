@@ -19,23 +19,44 @@ func NewRouter(services application.Services, issuer auth.TokenIssuer, cfg confi
 	}
 	r := gin.New()
 	r.Use(gin.Recovery(), requestIDMiddleware(), loggerMiddleware(log))
-	r.Use(cors.New(cors.Config{
+	corsConfig := cors.Config{
 		AllowOrigins:     cfg.CORSAllowedOrigins,
 		AllowMethods:     []string{"GET", "POST", "PATCH", "DELETE", "OPTIONS"},
-		AllowHeaders:     []string{"Authorization", "Content-Type", "X-Request-ID"},
-		ExposeHeaders:    []string{"X-Request-ID"},
+		AllowHeaders:     []string{"Authorization", "Content-Type", "Accept", "Origin", "X-Requested-With", "X-Request-ID"},
+		ExposeHeaders:    []string{"X-Request-ID", "Retry-After"},
 		AllowCredentials: true,
 		MaxAge:           12 * time.Hour,
-	}))
+	}
+	if cfg.CORSAllowAll {
+		corsConfig.AllowAllOrigins = true
+		corsConfig.AllowCredentials = false
+		corsConfig.AllowOrigins = nil
+	}
+	for _, origin := range cfg.CORSAllowedOrigins {
+		if origin == "*" {
+			corsConfig.AllowAllOrigins = true
+			corsConfig.AllowCredentials = false
+			corsConfig.AllowOrigins = nil
+			break
+		}
+	}
+	r.Use(cors.New(corsConfig))
 
-	h := handler{services: services}
+	h := handler{services: services, cfg: cfg}
 	r.GET("/health", h.health)
 	r.StaticFile("/docs/openapi.yaml", "docs/openapi.yaml")
+	r.Static("/uploads", cfg.UploadDir)
 	r.GET("/swagger/index.html", swaggerIndex)
 
 	api := r.Group("/api/v1")
 	api.POST("/auth/register", h.register)
 	api.POST("/auth/login", h.login)
+	api.POST("/auth/otp/request", rateLimitMiddleware(10, time.Minute), h.requestOTP)
+	api.POST("/auth/otp/verify", rateLimitMiddleware(20, time.Minute), h.verifyOTP)
+	api.GET("/public/businesses/:slug", h.getPublicBusiness)
+	api.POST("/public/bookings", rateLimitMiddleware(10, time.Minute), h.createGuestBooking)
+	api.GET("/public/bookings/:booking_id", h.getGuestBooking)
+	api.POST("/public/bookings/:booking_id/cancel", rateLimitMiddleware(10, time.Minute), h.cancelGuestBooking)
 
 	api.GET("/businesses", h.searchBusinesses)
 	api.GET("/businesses/:business_id", h.getBusiness)
@@ -47,12 +68,19 @@ func NewRouter(services application.Services, issuer auth.TokenIssuer, cfg confi
 	protected := api.Group("")
 	protected.Use(authMiddleware(issuer))
 	protected.GET("/auth/me", h.me)
+	protected.GET("/businesses/me", requireRoles(user.RoleBusinessOwner, user.RoleAdmin), h.listMyBusinesses)
 
 	protected.POST("/businesses", requireRoles(user.RoleBusinessOwner, user.RoleAdmin), h.createBusiness)
 	protected.PATCH("/businesses/:business_id", requireRoles(user.RoleBusinessOwner, user.RoleAdmin), h.updateBusiness)
 	protected.POST("/businesses/:business_id/services", requireRoles(user.RoleBusinessOwner, user.RoleAdmin), h.createService)
+	protected.PATCH("/businesses/:business_id/services/:service_id", requireRoles(user.RoleBusinessOwner, user.RoleAdmin), h.updateService)
+	protected.DELETE("/businesses/:business_id/services/:service_id", requireRoles(user.RoleBusinessOwner, user.RoleAdmin), h.deleteService)
 	protected.POST("/businesses/:business_id/staff", requireRoles(user.RoleBusinessOwner, user.RoleAdmin), h.createStaff)
 	protected.GET("/businesses/:business_id/bookings", requireRoles(user.RoleBusinessOwner, user.RoleAdmin), h.listBusinessBookings)
+	protected.PATCH("/businesses/:business_id/bookings/:booking_id/status", requireRoles(user.RoleBusinessOwner, user.RoleAdmin), h.updateBusinessBookingStatus)
+	protected.GET("/notifications", h.listNotifications)
+	protected.PATCH("/notifications/:notification_id/read", h.markNotificationRead)
+	protected.POST("/uploads/images", requireRoles(user.RoleBusinessOwner, user.RoleAdmin), h.uploadImage)
 
 	protected.POST("/bookings", requireRoles(user.RoleCustomer), h.createBooking)
 	protected.GET("/bookings/me", requireRoles(user.RoleCustomer), h.listMyBookings)

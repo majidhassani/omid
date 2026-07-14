@@ -64,7 +64,7 @@ func New(b booking.Booking, customerID uuid.UUID, rating int, comment string, im
 }
 
 func CanReview(b booking.Booking, customerID uuid.UUID) error {
-	if b.CustomerID != customerID {
+	if b.CustomerID == nil || *b.CustomerID != customerID {
 		return apperror.New(apperror.Forbidden, "only the booking customer can review")
 	}
 	if b.Status != booking.StatusCompleted {

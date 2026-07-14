@@ -25,6 +25,34 @@ func DefaultWorkingHours() []WorkingPeriod {
 	}
 }
 
+func ValidateWorkingHours(periods []WorkingPeriod) error {
+	if len(periods) == 0 {
+		return nil
+	}
+	seen := map[int]bool{}
+	for _, period := range periods {
+		if period.Weekday < 0 || period.Weekday > 6 || seen[period.Weekday] {
+			return apperror.New(apperror.Invalid, "working hours must contain unique weekdays from 0 to 6")
+		}
+		seen[period.Weekday] = true
+		if period.Closed {
+			continue
+		}
+		open, err := time.Parse("15:04", period.Open)
+		if err != nil {
+			return apperror.New(apperror.Invalid, "working hours open must use HH:MM")
+		}
+		closeAt, err := time.Parse("15:04", period.Close)
+		if err != nil {
+			return apperror.New(apperror.Invalid, "working hours close must use HH:MM")
+		}
+		if !closeAt.After(open) {
+			return apperror.New(apperror.Invalid, "working hours close must be after open")
+		}
+	}
+	return nil
+}
+
 func BoundsForDate(periods []WorkingPeriod, date time.Time, loc *time.Location) (time.Time, time.Time, error) {
 	if loc == nil {
 		loc = time.UTC

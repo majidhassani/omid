@@ -8,8 +8,10 @@ import (
 	"os/signal"
 	"syscall"
 	"time"
+	_ "time/tzdata"
 
 	"github.com/majid/omid-booking/internal/application"
+	notificationinfra "github.com/majid/omid-booking/internal/infrastructure/notification"
 	"github.com/majid/omid-booking/internal/infrastructure/postgres"
 	"github.com/majid/omid-booking/internal/infrastructure/security"
 	httpapi "github.com/majid/omid-booking/internal/interfaces/http"
@@ -37,18 +39,20 @@ func main() {
 	defer pool.Close()
 
 	repos := application.Repositories{
-		Users:      postgres.NewUserRepository(pool),
-		Businesses: postgres.NewBusinessRepository(pool),
-		Services:   postgres.NewServiceRepository(pool),
-		Staff:      postgres.NewStaffRepository(pool),
-		Bookings:   postgres.NewBookingRepository(pool),
-		Reviews:    postgres.NewReviewRepository(pool),
-		Favorites:  postgres.NewFavoriteRepository(pool),
-		Referrals:  postgres.NewReferralRepository(pool),
+		Users:         postgres.NewUserRepository(pool),
+		Businesses:    postgres.NewBusinessRepository(pool),
+		Services:      postgres.NewServiceRepository(pool),
+		Staff:         postgres.NewStaffRepository(pool),
+		Bookings:      postgres.NewBookingRepository(pool),
+		Reviews:       postgres.NewReviewRepository(pool),
+		Favorites:     postgres.NewFavoriteRepository(pool),
+		Referrals:     postgres.NewReferralRepository(pool),
+		OTPs:          postgres.NewOTPRepository(pool),
+		Notifications: postgres.NewNotificationRepository(pool),
 	}
 	hasher := security.NewBcryptHasher(bcrypt.DefaultCost)
 	jwtManager := security.NewJWTManager(cfg.JWTSecret, cfg.JWTIssuer, cfg.AccessTokenTTL)
-	services := application.NewServices(repos, hasher, jwtManager)
+	services := application.NewServices(repos, hasher, jwtManager, notificationinfra.NewMockSender())
 	router := httpapi.NewRouter(services, jwtManager, cfg, log)
 
 	server := &http.Server{

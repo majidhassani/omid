@@ -16,7 +16,7 @@ func TestReviewServiceRequiresCompletedBooking(t *testing.T) {
 	customerID := uuid.New()
 	bookingID := uuid.New()
 	bookings := &fakeBookingRepo{items: map[uuid.UUID]*booking.Booking{
-		bookingID: {ID: bookingID, CustomerID: customerID, BusinessID: uuid.New(), Status: booking.StatusConfirmed},
+		bookingID: {ID: bookingID, CustomerID: &customerID, BusinessID: uuid.New(), Status: booking.StatusConfirmed},
 	}}
 	reviews := &fakeReviewRepo{}
 	businesses := &fakeBusinessRepo{items: map[uuid.UUID]*business.Business{}}
@@ -35,7 +35,7 @@ func TestReviewServiceCreatesReviewAndUpdatesRating(t *testing.T) {
 	bookings := &fakeBookingRepo{items: map[uuid.UUID]*booking.Booking{
 		bookingID: {
 			ID:         bookingID,
-			CustomerID: customerID,
+			CustomerID: &customerID,
 			BusinessID: businessID,
 			ServiceID:  uuid.New(),
 			StartTime:  time.Now().Add(-2 * time.Hour),

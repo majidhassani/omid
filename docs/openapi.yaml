@@ -1,8 +1,8 @@
 openapi: 3.0.3
 info:
   title: Omid Local Service Booking API
-  version: 1.0.0
-  description: REST API for a smart local service booking marketplace.
+  version: 2.0.0
+  description: REST API for Hora. OTP and SMS delivery are mocked; the current OTP is always 12345.
 servers:
   - url: http://localhost:8080
 security:
@@ -84,6 +84,56 @@ paths:
                   username: customer
                   full_name: Sample Customer
                   role: CUSTOMER
+  /api/v1/auth/otp/request:
+    post:
+      tags: [Authentication]
+      security: []
+      summary: Request a mocked owner OTP
+      description: Maximum 3 requests per phone in 10 minutes. No SMS is sent; mock_code is 12345.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/OTPRequest" }
+            example: { phone: "09121234567", purpose: REGISTER }
+      responses:
+        "200": { description: Mock OTP created and expires in five minutes }
+        "400": { description: Invalid phone or purpose }
+        "429": { description: Request limit reached }
+  /api/v1/auth/otp/verify:
+    post:
+      tags: [Authentication]
+      security: []
+      summary: Verify mocked OTP and register or log in an owner
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/OTPVerifyRequest" }
+            example: { phone: "09121234567", code: "12345", full_name: "امید حسینی", role: BUSINESS_OWNER }
+      responses:
+        "200": { description: Phone verified and JWT issued }
+        "401": { description: Code is wrong, missing, or expired }
+        "429": { description: Failed-attempt limit reached }
+  /api/v1/businesses/me:
+    get:
+      tags: [Businesses]
+      summary: List businesses owned by the authenticated user
+      responses:
+        "200": { description: Owner businesses including pending businesses }
+  /api/v1/public/businesses/{slug}:
+    get:
+      tags: [Businesses]
+      security: []
+      summary: Get an active business site by slug
+      parameters:
+        - name: slug
+          in: path
+          required: true
+          schema: { type: string, pattern: "^[a-z0-9]+(?:-[a-z0-9]+)*$" }
+      responses:
+        "200": { description: Business, active services, active staff, timezone, and working hours }
+        "404": { description: Slug not found or business is not active }
   /api/v1/businesses:
     get:
       tags: [Businesses]
@@ -224,7 +274,7 @@ paths:
                     - id: 20000000-0000-0000-0000-000000000001
                       name: Classic Haircut
                       duration_minutes: 45
-                      price_cents: 1500000
+                      price_rials: 1500000
     post:
       tags: [Services]
       summary: Create a service
@@ -239,10 +289,32 @@ paths:
               name: Classic Haircut
               description: Clean cut and style.
               duration_minutes: 45
-              price_cents: 1500000
+              price_rials: 1500000
       responses:
         "201":
           description: Service created
+  /api/v1/businesses/{business_id}/services/{service_id}:
+    parameters:
+      - $ref: "#/components/parameters/BusinessID"
+      - name: service_id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    patch:
+      tags: [Services]
+      summary: Update a service
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/UpdateServiceRequest" }
+      responses:
+        "200": { description: Service updated }
+    delete:
+      tags: [Services]
+      summary: Soft-delete a service
+      responses:
+        "200": { description: Service deactivated and deleted }
   /api/v1/businesses/{business_id}/staff:
     parameters:
       - $ref: "#/components/parameters/BusinessID"
@@ -303,6 +375,51 @@ paths:
                     - start_time: "2026-07-01T09:00:00Z"
                       end_time: "2026-07-01T09:45:00Z"
                       staff_id: 30000000-0000-0000-0000-000000000001
+  /api/v1/public/bookings:
+    post:
+      tags: [Bookings]
+      security: []
+      summary: Create a guest booking without an account
+      description: Phone is normalized to +98. When staff_id is omitted, an available eligible staff member is selected automatically.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateGuestBookingRequest" }
+            example:
+              business_id: 10000000-0000-0000-0000-000000000001
+              service_id: 20000000-0000-0000-0000-000000000001
+              staff_id: 30000000-0000-0000-0000-000000000001
+              start_time: "2026-07-20T10:00:00+03:30"
+              customer_name: علی رضایی
+              customer_phone: "09121234567"
+              notes: ""
+      responses:
+        "201": { description: Booking ID, PENDING status, and tracking token }
+        "409": { description: Staff conflict or no staff is available }
+        "429": { description: Guest booking rate limit reached }
+  /api/v1/public/bookings/{booking_id}:
+    get:
+      tags: [Bookings]
+      security: []
+      summary: View a guest booking using its tracking token
+      parameters:
+        - $ref: "#/components/parameters/BookingID"
+        - $ref: "#/components/parameters/TrackingToken"
+      responses:
+        "200": { description: Guest booking details }
+        "403": { description: Invalid tracking token }
+  /api/v1/public/bookings/{booking_id}/cancel:
+    post:
+      tags: [Bookings]
+      security: []
+      summary: Cancel a guest booking using its tracking token
+      parameters:
+        - $ref: "#/components/parameters/BookingID"
+        - $ref: "#/components/parameters/TrackingToken"
+      responses:
+        "200": { description: Booking cancelled by customer }
+        "403": { description: Invalid tracking token }
   /api/v1/bookings:
     post:
       tags: [Bookings]
@@ -357,7 +474,22 @@ paths:
         - $ref: "#/components/parameters/PerPage"
       responses:
         "200":
-          description: Business bookings
+          description: Business bookings including customer name/phone and service/staff summaries
+  /api/v1/businesses/{business_id}/bookings/{booking_id}/status:
+    patch:
+      tags: [Bookings]
+      summary: Update a booking status as its business owner
+      parameters:
+        - $ref: "#/components/parameters/BusinessID"
+        - $ref: "#/components/parameters/BookingID"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/BookingStatusRequest" }
+            example: { status: CONFIRMED }
+      responses:
+        "200": { description: Booking status updated }
   /api/v1/staff/{staff_id}/bookings:
     get:
       tags: [Bookings]
@@ -448,6 +580,41 @@ paths:
       responses:
         "201":
           description: Referral created
+  /api/v1/notifications:
+    get:
+      tags: [Notifications]
+      summary: List the authenticated user's latest notifications
+      responses:
+        "200": { description: Up to 100 notifications, newest first }
+  /api/v1/notifications/{notification_id}/read:
+    patch:
+      tags: [Notifications]
+      summary: Mark an owned notification as read
+      parameters:
+        - name: notification_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Notification marked as read }
+        "404": { description: Notification not found for this user }
+  /api/v1/uploads/images:
+    post:
+      tags: [Uploads]
+      summary: Upload a business image
+      description: Requires BUSINESS_OWNER or ADMIN. Accepts JPEG, PNG, and WebP up to 5MB.
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [image]
+              properties:
+                image: { type: string, format: binary }
+      responses:
+        "201": { description: Public image URL, MIME type, and byte size }
+        "400": { description: Missing, oversized, or unsupported image }
   /api/v1/admin/users:
     get:
       tags: [Admin]
@@ -551,6 +718,12 @@ components:
       name: to
       in: query
       schema: { type: string, description: RFC3339 or YYYY-MM-DD }
+    TrackingToken:
+      name: token
+      in: query
+      required: true
+      description: Opaque token returned when the guest booking was created.
+      schema: { type: string, minLength: 32 }
   schemas:
     Envelope:
       type: object
@@ -576,6 +749,20 @@ components:
       properties:
         username: { type: string, example: customer }
         password: { type: string, format: password, example: password }
+    OTPRequest:
+      type: object
+      required: [phone, purpose]
+      properties:
+        phone: { type: string, example: "09121234567" }
+        purpose: { type: string, enum: [REGISTER, LOGIN] }
+    OTPVerifyRequest:
+      type: object
+      required: [phone, code]
+      properties:
+        phone: { type: string, example: "09121234567" }
+        code: { type: string, example: "12345" }
+        full_name: { type: string, maxLength: 120 }
+        role: { type: string, enum: [BUSINESS_OWNER], default: BUSINESS_OWNER }
     AuthEnvelope:
       allOf:
         - $ref: "#/components/schemas/Envelope"
@@ -587,6 +774,8 @@ components:
           user:
             id: 00000000-0000-0000-0000-000000000003
             username: customer
+            phone: "+989121234567"
+            full_name: Sample Customer
             role: CUSTOMER
     WorkingPeriod:
       type: object
@@ -597,9 +786,10 @@ components:
         closed: { type: boolean }
     CreateBusinessRequest:
       type: object
-      required: [name, category, latitude, longitude]
+      required: [slug, name, category, latitude, longitude]
       properties:
         owner_id: { type: string, format: uuid }
+        slug: { type: string, pattern: "^[a-z0-9]+(?:-[a-z0-9]+)*$", example: hora-beauty }
         name: { type: string }
         description: { type: string }
         category: { type: string }
@@ -615,10 +805,22 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/WorkingPeriod"
+        timezone: { type: string, example: Asia/Tehran, default: Asia/Tehran }
     UpdateBusinessRequest:
-      allOf:
-        - $ref: "#/components/schemas/CreateBusinessRequest"
+      type: object
       properties:
+        slug: { type: string, pattern: "^[a-z0-9]+(?:-[a-z0-9]+)*$" }
+        name: { type: string }
+        description: { type: string }
+        category: { type: string }
+        address: { type: string }
+        latitude: { type: number, format: double }
+        longitude: { type: number, format: double }
+        phone: { type: string }
+        cover_image_url: { type: string }
+        gallery_image_urls: { type: array, items: { type: string } }
+        working_hours: { type: array, items: { $ref: "#/components/schemas/WorkingPeriod" } }
+        timezone: { type: string, example: Asia/Tehran }
         status: { type: string, enum: [PENDING, ACTIVE, INACTIVE] }
     BusinessEnvelope:
       allOf:
@@ -637,7 +839,15 @@ components:
         name: { type: string }
         description: { type: string }
         duration_minutes: { type: integer, example: 45 }
-        price_cents: { type: integer, format: int64, example: 1500000 }
+        price_rials: { type: integer, format: int64, minimum: 0, example: 1500000 }
+        active: { type: boolean }
+    UpdateServiceRequest:
+      type: object
+      properties:
+        name: { type: string }
+        description: { type: string }
+        duration_minutes: { type: integer, minimum: 1 }
+        price_rials: { type: integer, format: int64, minimum: 0 }
         active: { type: boolean }
     CreateStaffRequest:
       type: object
@@ -662,6 +872,24 @@ components:
         staff_id: { type: string, format: uuid }
         start_time: { type: string, format: date-time }
         notes: { type: string }
+    CreateGuestBookingRequest:
+      type: object
+      required: [business_id, service_id, start_time, customer_name, customer_phone]
+      properties:
+        business_id: { type: string, format: uuid }
+        service_id: { type: string, format: uuid }
+        staff_id: { type: string, format: uuid, nullable: true }
+        start_time: { type: string, format: date-time, description: RFC3339 with offset recommended }
+        customer_name: { type: string, maxLength: 120 }
+        customer_phone: { type: string, example: "09121234567" }
+        notes: { type: string, maxLength: 1000 }
+    BookingStatusRequest:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [CONFIRMED, COMPLETED, CANCELLED_BY_BUSINESS, NO_SHOW]
     CreateReviewRequest:
       type: object
       required: [booking_id, rating]
