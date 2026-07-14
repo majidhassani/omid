@@ -15,6 +15,9 @@ type Config struct {
 	JWTIssuer          string
 	AccessTokenTTL     time.Duration
 	CORSAllowedOrigins []string
+	CORSAllowAll       bool
+	UploadDir          string
+	PublicBaseURL      string
 }
 
 func Load() Config {
@@ -25,8 +28,23 @@ func Load() Config {
 		JWTSecret:          getEnv("JWT_SECRET", "development-only-change-me"),
 		JWTIssuer:          getEnv("JWT_ISSUER", "omid-booking"),
 		AccessTokenTTL:     getDurationEnv("ACCESS_TOKEN_TTL", 24*time.Hour),
-		CORSAllowedOrigins: splitCSV(getEnv("CORS_ALLOWED_ORIGINS", "http://localhost:3000,http://localhost:8080")),
+		CORSAllowedOrigins: splitCSV(getEnv("CORS_ALLOWED_ORIGINS", "*")),
+		CORSAllowAll:       getBoolEnv("CORS_ALLOW_ALL", true),
+		UploadDir:          getEnv("UPLOAD_DIR", "uploads"),
+		PublicBaseURL:      strings.TrimRight(getEnv("PUBLIC_BASE_URL", ""), "/"),
 	}
+}
+
+func getBoolEnv(key string, fallback bool) bool {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback
+	}
+	value, err := strconv.ParseBool(raw)
+	if err != nil {
+		return fallback
+	}
+	return value
 }
 
 func getEnv(key, fallback string) string {

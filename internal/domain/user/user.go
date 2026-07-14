@@ -19,14 +19,31 @@ const (
 )
 
 type User struct {
-	ID           uuid.UUID  `json:"id"`
-	Username     string     `json:"username"`
-	PasswordHash string     `json:"-"`
-	FullName     string     `json:"full_name"`
-	Role         Role       `json:"role"`
-	CreatedAt    time.Time  `json:"created_at"`
-	UpdatedAt    time.Time  `json:"updated_at"`
-	DeletedAt    *time.Time `json:"deleted_at,omitempty"`
+	ID              uuid.UUID  `json:"id"`
+	Username        string     `json:"username"`
+	Phone           string     `json:"phone"`
+	PasswordHash    string     `json:"-"`
+	FullName        string     `json:"full_name"`
+	Role            Role       `json:"role"`
+	PhoneVerifiedAt *time.Time `json:"phone_verified_at,omitempty"`
+	CreatedAt       time.Time  `json:"created_at"`
+	UpdatedAt       time.Time  `json:"updated_at"`
+	DeletedAt       *time.Time `json:"deleted_at,omitempty"`
+}
+
+func NewWithPhone(phone, fullName string, role Role) (*User, error) {
+	phone = strings.TrimSpace(phone)
+	if phone == "" {
+		return nil, apperror.New(apperror.Invalid, "phone is required")
+	}
+	if role != RoleBusinessOwner {
+		return nil, apperror.New(apperror.Invalid, "OTP registration is only available for business owners")
+	}
+	now := time.Now().UTC()
+	return &User{
+		ID: uuid.New(), Username: "phone:" + phone, Phone: phone, FullName: strings.TrimSpace(fullName),
+		Role: role, PhoneVerifiedAt: &now, CreatedAt: now, UpdatedAt: now,
+	}, nil
 }
 
 type ListFilter struct {

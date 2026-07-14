@@ -17,6 +17,8 @@ import (
 	"github.com/majid/omid-booking/internal/domain/business"
 	"github.com/majid/omid-booking/internal/domain/common"
 	"github.com/majid/omid-booking/internal/domain/favorite"
+	"github.com/majid/omid-booking/internal/domain/notification"
+	"github.com/majid/omid-booking/internal/domain/otp"
 	"github.com/majid/omid-booking/internal/domain/referral"
 	"github.com/majid/omid-booking/internal/domain/review"
 	"github.com/majid/omid-booking/internal/domain/service"
@@ -107,6 +109,13 @@ func ptrUUIDValue(id *uuid.UUID) any {
 	return *id
 }
 
+func nullableText(value string) any {
+	if strings.TrimSpace(value) == "" {
+		return nil
+	}
+	return value
+}
+
 type UserRepository struct {
 	db *pgxpool.Pool
 }
@@ -117,24 +126,36 @@ func NewUserRepository(db *pgxpool.Pool) *UserRepository {
 
 func (r *UserRepository) Create(ctx context.Context, u *user.User) error {
 	query := `
-		INSERT INTO users (id, username, password_hash, full_name, role, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)`
-	_, err := r.db.Exec(ctx, query, u.ID, strings.ToLower(u.Username), u.PasswordHash, u.FullName, u.Role, u.CreatedAt, u.UpdatedAt)
+		INSERT INTO users (id, username, phone, password_hash, full_name, role, phone_verified_at, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`
+	_, err := r.db.Exec(ctx, query, u.ID, strings.ToLower(u.Username), nullableText(u.Phone), u.PasswordHash, u.FullName, u.Role, u.PhoneVerifiedAt, u.CreatedAt, u.UpdatedAt)
 	return mapErr(err, "user not found")
 }
 
 func (r *UserRepository) FindByID(ctx context.Context, id uuid.UUID) (*user.User, error) {
 	query := `
-		SELECT id, username, password_hash, full_name, role, created_at, updated_at, deleted_at
+		SELECT id, username, phone, password_hash, full_name, role, phone_verified_at, created_at, updated_at, deleted_at
 		FROM users WHERE id = $1 AND deleted_at IS NULL`
 	return scanUser(r.db.QueryRow(ctx, query, id))
 }
 
 func (r *UserRepository) FindByUsername(ctx context.Context, username string) (*user.User, error) {
 	query := `
-		SELECT id, username, password_hash, full_name, role, created_at, updated_at, deleted_at
+		SELECT id, username, phone, password_hash, full_name, role, phone_verified_at, created_at, updated_at, deleted_at
 		FROM users WHERE lower(username) = lower($1) AND deleted_at IS NULL`
 	return scanUser(r.db.QueryRow(ctx, query, username))
+}
+
+func (r *UserRepository) FindByPhone(ctx context.Context, phone string) (*user.User, error) {
+	query := `SELECT id, username, phone, password_hash, full_name, role, phone_verified_at, created_at, updated_at, deleted_at
+		FROM users WHERE lower(phone)=lower($1) AND deleted_at IS NULL`
+	return scanUser(r.db.QueryRow(ctx, query, phone))
+}
+
+func (r *UserRepository) UpdateOTPProfile(ctx context.Context, id uuid.UUID, fullName string, verifiedAt time.Time) error {
+	tag, err := r.db.Exec(ctx, `UPDATE users SET full_name=CASE WHEN $2='' THEN full_name ELSE $2 END,
+		phone_verified_at=$3, updated_at=now() WHERE id=$1 AND deleted_at IS NULL`, id, strings.TrimSpace(fullName), verifiedAt)
+	return execOne(tag, err, "user not found")
 }
 
 func (r *UserRepository) List(ctx context.Context, filter user.ListFilter) ([]user.User, int, error) {
@@ -155,7 +176,7 @@ func (r *UserRepository) List(ctx context.Context, filter user.ListFilter) ([]us
 	}
 	args = append(args, page.Limit(), page.Offset())
 	query := fmt.Sprintf(`
-		SELECT id, username, password_hash, full_name, role, created_at, updated_at, deleted_at
+		SELECT id, username, phone, password_hash, full_name, role, phone_verified_at, created_at, updated_at, deleted_at
 		FROM users %s ORDER BY created_at DESC LIMIT $%d OFFSET $%d`, where, len(args)-1, len(args))
 	rows, err := r.db.Query(ctx, query, args...)
 	if err != nil {
@@ -175,11 +196,14 @@ func (r *UserRepository) List(ctx context.Context, filter user.ListFilter) ([]us
 
 func scanUser(row scanner) (*user.User, error) {
 	var u user.User
-	var deletedAt sql.NullTime
-	if err := row.Scan(&u.ID, &u.Username, &u.PasswordHash, &u.FullName, &u.Role, &u.CreatedAt, &u.UpdatedAt, &deletedAt); err != nil {
+	var phone sql.NullString
+	var verifiedAt, deletedAt sql.NullTime
+	if err := row.Scan(&u.ID, &u.Username, &phone, &u.PasswordHash, &u.FullName, &u.Role, &verifiedAt, &u.CreatedAt, &u.UpdatedAt, &deletedAt); err != nil {
 		return nil, mapErr(err, "user not found")
 	}
 	u.DeletedAt = nullTimePtr(deletedAt)
+	u.Phone = phone.String
+	u.PhoneVerifiedAt = nullTimePtr(verifiedAt)
 	return &u, nil
 }
 
@@ -198,14 +222,14 @@ func (r *BusinessRepository) Create(ctx context.Context, b *business.Business) e
 	}
 	query := `
 		INSERT INTO businesses (
-			id, owner_id, name, description, category, address, latitude, longitude, phone,
-			cover_image_url, gallery_image_urls, working_hours, status, average_rating,
+			id, owner_id, slug, name, description, category, address, latitude, longitude, phone,
+			cover_image_url, gallery_image_urls, working_hours, timezone, status, average_rating,
 			review_count, created_at, updated_at
 		)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)`
 	_, err = r.db.Exec(ctx, query,
-		b.ID, b.OwnerID, b.Name, b.Description, b.Category, b.Address, b.Latitude, b.Longitude, b.Phone,
-		b.CoverImageURL, b.GalleryImageURLs, hours, b.Status, b.AverageRating, b.ReviewCount, b.CreatedAt, b.UpdatedAt,
+		b.ID, b.OwnerID, b.Slug, b.Name, b.Description, b.Category, b.Address, b.Latitude, b.Longitude, b.Phone,
+		b.CoverImageURL, b.GalleryImageURLs, hours, b.Timezone, b.Status, b.AverageRating, b.ReviewCount, b.CreatedAt, b.UpdatedAt,
 	)
 	return mapErr(err, "business not found")
 }
@@ -217,14 +241,35 @@ func (r *BusinessRepository) Update(ctx context.Context, b *business.Business) e
 	}
 	query := `
 		UPDATE businesses SET
-			name=$2, description=$3, category=$4, address=$5, latitude=$6, longitude=$7, phone=$8,
-			cover_image_url=$9, gallery_image_urls=$10, working_hours=$11, status=$12, updated_at=now()
+			slug=$2, name=$3, description=$4, category=$5, address=$6, latitude=$7, longitude=$8, phone=$9,
+			cover_image_url=$10, gallery_image_urls=$11, working_hours=$12, timezone=$13, status=$14, updated_at=now()
 		WHERE id=$1 AND deleted_at IS NULL`
 	tag, err := r.db.Exec(ctx, query,
-		b.ID, b.Name, b.Description, b.Category, b.Address, b.Latitude, b.Longitude, b.Phone,
-		b.CoverImageURL, b.GalleryImageURLs, hours, b.Status,
+		b.ID, b.Slug, b.Name, b.Description, b.Category, b.Address, b.Latitude, b.Longitude, b.Phone,
+		b.CoverImageURL, b.GalleryImageURLs, hours, b.Timezone, b.Status,
 	)
 	return execOne(tag, err, "business not found")
+}
+
+func (r *BusinessRepository) FindBySlug(ctx context.Context, slug string) (*business.Business, error) {
+	return scanBusiness(r.db.QueryRow(ctx, businessSelect()+" WHERE lower(b.slug)=lower($1) AND b.status='ACTIVE' AND b.deleted_at IS NULL", slug))
+}
+
+func (r *BusinessRepository) ListByOwner(ctx context.Context, ownerID uuid.UUID) ([]business.Business, error) {
+	rows, err := r.db.Query(ctx, businessSelect()+" WHERE b.owner_id=$1 AND b.deleted_at IS NULL ORDER BY b.created_at DESC", ownerID)
+	if err != nil {
+		return nil, mapErr(err, "businesses not found")
+	}
+	defer rows.Close()
+	items := []business.Business{}
+	for rows.Next() {
+		b, err := scanBusiness(rows)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, *b)
+	}
+	return items, mapErr(rows.Err(), "businesses not found")
 }
 
 func (r *BusinessRepository) FindByID(ctx context.Context, id uuid.UUID) (*business.Business, error) {
@@ -260,10 +305,10 @@ func (r *BusinessRepository) Search(ctx context.Context, filter business.SearchF
 		conditions = append(conditions, `
 			EXISTS (
 				SELECT 1 FROM jsonb_to_recordset(b.working_hours) AS wh(weekday int, open text, close text, closed bool)
-				WHERE wh.weekday = EXTRACT(DOW FROM now() AT TIME ZONE 'UTC')::int
+				WHERE wh.weekday = EXTRACT(DOW FROM now() AT TIME ZONE b.timezone)::int
 				AND COALESCE(wh.closed, false) = false
-				AND (now() AT TIME ZONE 'UTC')::time >= wh.open::time
-				AND (now() AT TIME ZONE 'UTC')::time < wh.close::time
+				AND (now() AT TIME ZONE b.timezone)::time >= wh.open::time
+				AND (now() AT TIME ZONE b.timezone)::time < wh.close::time
 			)`)
 	}
 	if filter.Latitude != nil && filter.Longitude != nil && filter.RadiusKM != nil {
@@ -365,8 +410,8 @@ func (r *BusinessRepository) UpdateRatingSummary(ctx context.Context, id uuid.UU
 
 func businessSelect() string {
 	return `
-		SELECT b.id, b.owner_id, b.name, b.description, b.category, b.address, b.latitude, b.longitude,
-			b.phone, b.cover_image_url, b.gallery_image_urls, b.working_hours, b.status,
+		SELECT b.id, b.owner_id, b.slug, b.name, b.description, b.category, b.address, b.latitude, b.longitude,
+			b.phone, b.cover_image_url, b.gallery_image_urls, b.working_hours, b.timezone, b.status,
 			b.average_rating, b.review_count, b.created_at, b.updated_at, b.deleted_at
 		FROM businesses b`
 }
@@ -376,8 +421,8 @@ func scanBusiness(row scanner) (*business.Business, error) {
 	var workingHours []byte
 	var deletedAt sql.NullTime
 	if err := row.Scan(
-		&b.ID, &b.OwnerID, &b.Name, &b.Description, &b.Category, &b.Address, &b.Latitude, &b.Longitude,
-		&b.Phone, &b.CoverImageURL, &b.GalleryImageURLs, &workingHours, &b.Status,
+		&b.ID, &b.OwnerID, &b.Slug, &b.Name, &b.Description, &b.Category, &b.Address, &b.Latitude, &b.Longitude,
+		&b.Phone, &b.CoverImageURL, &b.GalleryImageURLs, &workingHours, &b.Timezone, &b.Status,
 		&b.AverageRating, &b.ReviewCount, &b.CreatedAt, &b.UpdatedAt, &deletedAt,
 	); err != nil {
 		return nil, mapErr(err, "business not found")
@@ -400,30 +445,30 @@ func NewServiceRepository(db *pgxpool.Pool) *ServiceRepository {
 
 func (r *ServiceRepository) Create(ctx context.Context, svc *service.Service) error {
 	query := `
-		INSERT INTO services (id, business_id, name, description, duration_minutes, price_cents, active, created_at, updated_at)
+		INSERT INTO services (id, business_id, name, description, duration_minutes, price_rials, active, created_at, updated_at)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`
-	_, err := r.db.Exec(ctx, query, svc.ID, svc.BusinessID, svc.Name, svc.Description, svc.DurationMinutes, svc.PriceCents, svc.Active, svc.CreatedAt, svc.UpdatedAt)
+	_, err := r.db.Exec(ctx, query, svc.ID, svc.BusinessID, svc.Name, svc.Description, svc.DurationMinutes, svc.PriceRials, svc.Active, svc.CreatedAt, svc.UpdatedAt)
 	return mapErr(err, "service not found")
 }
 
 func (r *ServiceRepository) Update(ctx context.Context, svc *service.Service) error {
 	query := `
-		UPDATE services SET name=$2, description=$3, duration_minutes=$4, price_cents=$5, active=$6, updated_at=now()
+		UPDATE services SET name=$2, description=$3, duration_minutes=$4, price_rials=$5, active=$6, updated_at=now()
 		WHERE id=$1 AND deleted_at IS NULL`
-	tag, err := r.db.Exec(ctx, query, svc.ID, svc.Name, svc.Description, svc.DurationMinutes, svc.PriceCents, svc.Active)
+	tag, err := r.db.Exec(ctx, query, svc.ID, svc.Name, svc.Description, svc.DurationMinutes, svc.PriceRials, svc.Active)
 	return execOne(tag, err, "service not found")
 }
 
 func (r *ServiceRepository) FindByID(ctx context.Context, id uuid.UUID) (*service.Service, error) {
 	query := `
-		SELECT id, business_id, name, description, duration_minutes, price_cents, active, created_at, updated_at, deleted_at
+		SELECT id, business_id, name, description, duration_minutes, price_rials, active, created_at, updated_at, deleted_at
 		FROM services WHERE id=$1 AND deleted_at IS NULL`
 	return scanService(r.db.QueryRow(ctx, query, id))
 }
 
 func (r *ServiceRepository) ListByBusiness(ctx context.Context, businessID uuid.UUID, activeOnly bool) ([]service.Service, error) {
 	query := `
-		SELECT id, business_id, name, description, duration_minutes, price_cents, active, created_at, updated_at, deleted_at
+		SELECT id, business_id, name, description, duration_minutes, price_rials, active, created_at, updated_at, deleted_at
 		FROM services WHERE business_id=$1 AND deleted_at IS NULL`
 	args := []any{businessID}
 	if activeOnly {
@@ -446,10 +491,15 @@ func (r *ServiceRepository) ListByBusiness(ctx context.Context, businessID uuid.
 	return services, mapErr(rows.Err(), "services not found")
 }
 
+func (r *ServiceRepository) SoftDelete(ctx context.Context, id uuid.UUID) error {
+	tag, err := r.db.Exec(ctx, "UPDATE services SET active=false, deleted_at=now(), updated_at=now() WHERE id=$1 AND deleted_at IS NULL", id)
+	return execOne(tag, err, "service not found")
+}
+
 func scanService(row scanner) (*service.Service, error) {
 	var svc service.Service
 	var deletedAt sql.NullTime
-	if err := row.Scan(&svc.ID, &svc.BusinessID, &svc.Name, &svc.Description, &svc.DurationMinutes, &svc.PriceCents, &svc.Active, &svc.CreatedAt, &svc.UpdatedAt, &deletedAt); err != nil {
+	if err := row.Scan(&svc.ID, &svc.BusinessID, &svc.Name, &svc.Description, &svc.DurationMinutes, &svc.PriceRials, &svc.Active, &svc.CreatedAt, &svc.UpdatedAt, &deletedAt); err != nil {
 		return nil, mapErr(err, "service not found")
 	}
 	svc.DeletedAt = nullTimePtr(deletedAt)
@@ -616,16 +666,19 @@ func (r *BookingRepository) Create(ctx context.Context, bk *booking.Booking) err
 		}
 	}
 	query := `
-		INSERT INTO bookings (id, customer_id, business_id, service_id, staff_id, start_time, end_time, status, notes, created_at, updated_at)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`
-	if _, err := tx.Exec(ctx, query, bk.ID, bk.CustomerID, bk.BusinessID, bk.ServiceID, ptrUUIDValue(bk.StaffID), bk.StartTime, bk.EndTime, bk.Status, bk.Notes, bk.CreatedAt, bk.UpdatedAt); err != nil {
+		INSERT INTO bookings (id, customer_id, customer_name, customer_phone, business_id, service_id, staff_id,
+			start_time, end_time, status, notes, tracking_token, created_at, updated_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`
+	if _, err := tx.Exec(ctx, query, bk.ID, ptrUUIDValue(bk.CustomerID), bk.CustomerName, bk.CustomerPhone,
+		bk.BusinessID, bk.ServiceID, ptrUUIDValue(bk.StaffID), bk.StartTime, bk.EndTime, bk.Status, bk.Notes,
+		nullableText(bk.TrackingToken), bk.CreatedAt, bk.UpdatedAt); err != nil {
 		return mapErr(err, "booking not found")
 	}
 	return mapErr(tx.Commit(ctx), "booking not found")
 }
 
 func (r *BookingRepository) FindByID(ctx context.Context, id uuid.UUID) (*booking.Booking, error) {
-	query := bookingSelect() + " WHERE id=$1 AND deleted_at IS NULL"
+	query := bookingSelect() + " WHERE bk.id=$1 AND bk.deleted_at IS NULL"
 	return scanBooking(r.db.QueryRow(ctx, query, id))
 }
 
@@ -669,39 +722,39 @@ func (r *BookingRepository) List(ctx context.Context, filter booking.ListFilter)
 	if page.PerPage == 0 {
 		page = pagination.New(0, 0)
 	}
-	conditions := []string{"deleted_at IS NULL"}
+	conditions := []string{"bk.deleted_at IS NULL"}
 	args := []any{}
 	if filter.CustomerID != nil {
 		args = append(args, *filter.CustomerID)
-		conditions = append(conditions, fmt.Sprintf("customer_id=$%d", len(args)))
+		conditions = append(conditions, fmt.Sprintf("bk.customer_id=$%d", len(args)))
 	}
 	if filter.BusinessID != nil {
 		args = append(args, *filter.BusinessID)
-		conditions = append(conditions, fmt.Sprintf("business_id=$%d", len(args)))
+		conditions = append(conditions, fmt.Sprintf("bk.business_id=$%d", len(args)))
 	}
 	if filter.StaffID != nil {
 		args = append(args, *filter.StaffID)
-		conditions = append(conditions, fmt.Sprintf("staff_id=$%d", len(args)))
+		conditions = append(conditions, fmt.Sprintf("bk.staff_id=$%d", len(args)))
 	}
 	if filter.Status != nil {
 		args = append(args, *filter.Status)
-		conditions = append(conditions, fmt.Sprintf("status=$%d", len(args)))
+		conditions = append(conditions, fmt.Sprintf("bk.status=$%d", len(args)))
 	}
 	if filter.From != nil {
 		args = append(args, *filter.From)
-		conditions = append(conditions, fmt.Sprintf("start_time >= $%d", len(args)))
+		conditions = append(conditions, fmt.Sprintf("bk.start_time >= $%d", len(args)))
 	}
 	if filter.To != nil {
 		args = append(args, *filter.To)
-		conditions = append(conditions, fmt.Sprintf("start_time < $%d", len(args)))
+		conditions = append(conditions, fmt.Sprintf("bk.start_time < $%d", len(args)))
 	}
 	where := "WHERE " + strings.Join(conditions, " AND ")
 	var total int
-	if err := r.db.QueryRow(ctx, "SELECT count(*) FROM bookings "+where, args...).Scan(&total); err != nil {
+	if err := r.db.QueryRow(ctx, "SELECT count(*) FROM bookings bk "+where, args...).Scan(&total); err != nil {
 		return nil, 0, mapErr(err, "bookings not found")
 	}
 	args = append(args, page.Limit(), page.Offset())
-	query := fmt.Sprintf("%s %s ORDER BY start_time DESC LIMIT $%d OFFSET $%d", bookingSelect(), where, len(args)-1, len(args))
+	query := fmt.Sprintf("%s %s ORDER BY bk.start_time DESC LIMIT $%d OFFSET $%d", bookingSelect(), where, len(args)-1, len(args))
 	rows, err := r.db.Query(ctx, query, args...)
 	if err != nil {
 		return nil, 0, mapErr(err, "bookings not found")
@@ -720,18 +773,33 @@ func (r *BookingRepository) List(ctx context.Context, filter booking.ListFilter)
 
 func bookingSelect() string {
 	return `
-		SELECT id, customer_id, business_id, service_id, staff_id::text, start_time, end_time, status, notes, created_at, updated_at, deleted_at
-		FROM bookings`
+		SELECT bk.id, bk.customer_id::text, bk.customer_name, bk.customer_phone, bk.business_id, bk.service_id,
+			bk.staff_id::text, bk.start_time, bk.end_time, bk.status, bk.notes, bk.tracking_token,
+			bk.created_at, bk.updated_at, bk.deleted_at,
+			s.id, s.name, sm.id::text, sm.name
+		FROM bookings bk
+		JOIN services s ON s.id=bk.service_id
+		LEFT JOIN staff_members sm ON sm.id=bk.staff_id`
 }
 
 func scanBooking(row scanner) (*booking.Booking, error) {
 	var bk booking.Booking
-	var staffID sql.NullString
+	var customerID, staffID, trackingToken, staffRefID, staffName sql.NullString
 	var deletedAt sql.NullTime
-	if err := row.Scan(&bk.ID, &bk.CustomerID, &bk.BusinessID, &bk.ServiceID, &staffID, &bk.StartTime, &bk.EndTime, &bk.Status, &bk.Notes, &bk.CreatedAt, &bk.UpdatedAt, &deletedAt); err != nil {
+	var serviceID uuid.UUID
+	var serviceName string
+	if err := row.Scan(&bk.ID, &customerID, &bk.CustomerName, &bk.CustomerPhone, &bk.BusinessID, &bk.ServiceID,
+		&staffID, &bk.StartTime, &bk.EndTime, &bk.Status, &bk.Notes, &trackingToken, &bk.CreatedAt, &bk.UpdatedAt,
+		&deletedAt, &serviceID, &serviceName, &staffRefID, &staffName); err != nil {
 		return nil, mapErr(err, "booking not found")
 	}
 	bk.StaffID = nullUUIDPtr(staffID)
+	bk.CustomerID = nullUUIDPtr(customerID)
+	bk.TrackingToken = trackingToken.String
+	bk.Service = &booking.Reference{ID: serviceID, Name: serviceName}
+	if id := nullUUIDPtr(staffRefID); id != nil {
+		bk.Staff = &booking.Reference{ID: *id, Name: staffName.String}
+	}
 	bk.DeletedAt = nullTimePtr(deletedAt)
 	return &bk, nil
 }
@@ -850,8 +918,8 @@ func (r *FavoriteRepository) ListByUser(ctx context.Context, userID uuid.UUID, p
 	}
 	query := `
 		SELECT f.user_id, f.business_id, f.created_at,
-			b.id, b.owner_id, b.name, b.description, b.category, b.address, b.latitude, b.longitude,
-			b.phone, b.cover_image_url, b.gallery_image_urls, b.working_hours, b.status,
+			b.id, b.owner_id, b.slug, b.name, b.description, b.category, b.address, b.latitude, b.longitude,
+			b.phone, b.cover_image_url, b.gallery_image_urls, b.working_hours, b.timezone, b.status,
 			b.average_rating, b.review_count, b.created_at, b.updated_at, b.deleted_at
 		FROM favorites f
 		JOIN businesses b ON b.id = f.business_id AND b.deleted_at IS NULL
@@ -870,8 +938,8 @@ func (r *FavoriteRepository) ListByUser(ctx context.Context, userID uuid.UUID, p
 		var deletedAt sql.NullTime
 		if err := rows.Scan(
 			&fav.UserID, &fav.BusinessID, &fav.CreatedAt,
-			&b.ID, &b.OwnerID, &b.Name, &b.Description, &b.Category, &b.Address, &b.Latitude, &b.Longitude,
-			&b.Phone, &b.CoverImageURL, &b.GalleryImageURLs, &workingHours, &b.Status,
+			&b.ID, &b.OwnerID, &b.Slug, &b.Name, &b.Description, &b.Category, &b.Address, &b.Latitude, &b.Longitude,
+			&b.Phone, &b.CoverImageURL, &b.GalleryImageURLs, &workingHours, &b.Timezone, &b.Status,
 			&b.AverageRating, &b.ReviewCount, &b.CreatedAt, &b.UpdatedAt, &deletedAt,
 		); err != nil {
 			return nil, 0, mapErr(err, "favorites not found")
@@ -935,4 +1003,90 @@ func (r *ReferralRepository) List(ctx context.Context, page pagination.Page) ([]
 		refs = append(refs, ref)
 	}
 	return refs, total, mapErr(rows.Err(), "referrals not found")
+}
+
+type OTPRepository struct{ db *pgxpool.Pool }
+
+func NewOTPRepository(db *pgxpool.Pool) *OTPRepository { return &OTPRepository{db: db} }
+
+func (r *OTPRepository) Create(ctx context.Context, item *otp.Challenge) error {
+	_, err := r.db.Exec(ctx, `INSERT INTO otp_challenges
+		(id, phone, purpose, code_hash, expires_at, attempts, verified_at, created_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`, item.ID, item.Phone, item.Purpose, item.CodeHash,
+		item.ExpiresAt, item.Attempts, item.VerifiedAt, item.CreatedAt)
+	return mapErr(err, "OTP challenge not found")
+}
+
+func (r *OTPRepository) FindLatest(ctx context.Context, phone string) (*otp.Challenge, error) {
+	var item otp.Challenge
+	var verifiedAt sql.NullTime
+	err := r.db.QueryRow(ctx, `SELECT id, phone, purpose, code_hash, expires_at, attempts, verified_at, created_at
+		FROM otp_challenges WHERE phone=$1 AND verified_at IS NULL ORDER BY created_at DESC LIMIT 1`, phone).
+		Scan(&item.ID, &item.Phone, &item.Purpose, &item.CodeHash, &item.ExpiresAt, &item.Attempts, &verifiedAt, &item.CreatedAt)
+	if err != nil {
+		return nil, mapErr(err, "OTP challenge not found")
+	}
+	item.VerifiedAt = nullTimePtr(verifiedAt)
+	return &item, nil
+}
+
+func (r *OTPRepository) CountRecent(ctx context.Context, phone string, since time.Time) (int, error) {
+	var count int
+	err := r.db.QueryRow(ctx, "SELECT count(*) FROM otp_challenges WHERE phone=$1 AND created_at >= $2", phone, since).Scan(&count)
+	return count, mapErr(err, "OTP challenges not found")
+}
+
+func (r *OTPRepository) IncrementAttempts(ctx context.Context, id uuid.UUID) error {
+	tag, err := r.db.Exec(ctx, "UPDATE otp_challenges SET attempts=attempts+1 WHERE id=$1", id)
+	return execOne(tag, err, "OTP challenge not found")
+}
+
+func (r *OTPRepository) MarkVerified(ctx context.Context, id uuid.UUID, at time.Time) error {
+	tag, err := r.db.Exec(ctx, "UPDATE otp_challenges SET verified_at=$2 WHERE id=$1 AND verified_at IS NULL", id, at)
+	return execOne(tag, err, "OTP challenge not found")
+}
+
+type NotificationRepository struct{ db *pgxpool.Pool }
+
+func NewNotificationRepository(db *pgxpool.Pool) *NotificationRepository {
+	return &NotificationRepository{db: db}
+}
+
+func (r *NotificationRepository) Create(ctx context.Context, item *notification.Notification) error {
+	data, err := json.Marshal(item.Data)
+	if err != nil {
+		return apperror.Wrap(apperror.Invalid, "invalid notification data", err)
+	}
+	_, err = r.db.Exec(ctx, `INSERT INTO notifications (id,user_id,type,title,message,data,read_at,created_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`, item.ID, item.UserID, item.Type, item.Title, item.Message, data, item.ReadAt, item.CreatedAt)
+	return mapErr(err, "notification not found")
+}
+
+func (r *NotificationRepository) ListByUser(ctx context.Context, userID uuid.UUID) ([]notification.Notification, error) {
+	rows, err := r.db.Query(ctx, `SELECT id,user_id,type,title,message,data,read_at,created_at
+		FROM notifications WHERE user_id=$1 ORDER BY created_at DESC LIMIT 100`, userID)
+	if err != nil {
+		return nil, mapErr(err, "notifications not found")
+	}
+	defer rows.Close()
+	items := []notification.Notification{}
+	for rows.Next() {
+		var item notification.Notification
+		var data []byte
+		var readAt sql.NullTime
+		if err := rows.Scan(&item.ID, &item.UserID, &item.Type, &item.Title, &item.Message, &data, &readAt, &item.CreatedAt); err != nil {
+			return nil, mapErr(err, "notifications not found")
+		}
+		item.ReadAt = nullTimePtr(readAt)
+		if err := json.Unmarshal(data, &item.Data); err != nil {
+			item.Data = map[string]any{}
+		}
+		items = append(items, item)
+	}
+	return items, mapErr(rows.Err(), "notifications not found")
+}
+
+func (r *NotificationRepository) MarkRead(ctx context.Context, id, userID uuid.UUID) error {
+	tag, err := r.db.Exec(ctx, `UPDATE notifications SET read_at=COALESCE(read_at,now()) WHERE id=$1 AND user_id=$2`, id, userID)
+	return execOne(tag, err, "notification not found")
 }

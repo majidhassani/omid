@@ -140,6 +140,42 @@ func TestBookingServiceRejectsOutsideWorkingHours(t *testing.T) {
 	}
 }
 
+func TestGuestBookingNormalizesPhoneAndAutoAssignsStaff(t *testing.T) {
+	ctx := context.Background()
+	businessID, serviceID, staffID := uuid.New(), uuid.New(), uuid.New()
+	bookings := &fakeBookingRepo{}
+	svc := NewBookingService(
+		&fakeBusinessRepo{items: map[uuid.UUID]*business.Business{businessID: {ID: businessID, Status: business.StatusActive, Timezone: "Asia/Tehran"}}},
+		&fakeServiceRepo{items: map[uuid.UUID]*service.Service{serviceID: {ID: serviceID, BusinessID: businessID, DurationMinutes: 45, Active: true}}},
+		&fakeStaffRepo{items: map[uuid.UUID]*staff.StaffMember{staffID: {ID: staffID, BusinessID: businessID, Active: true, AssignedServiceIDs: []uuid.UUID{serviceID}}}},
+		bookings,
+	)
+	loc, err := time.LoadLocation("Asia/Tehran")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := nextMondayAt(10).In(loc)
+	created, err := svc.CreateGuestBooking(ctx, CreateBookingInput{
+		BusinessID: businessID, ServiceID: serviceID, StartTime: start,
+		CustomerName: " مهمان تست ", CustomerPhone: "09121234567",
+	})
+	if err != nil {
+		t.Fatalf("create guest booking: %v", err)
+	}
+	if created.CustomerID != nil {
+		t.Fatal("guest booking must not have a customer account id")
+	}
+	if created.CustomerPhone != "+989121234567" {
+		t.Fatalf("unexpected normalized phone: %s", created.CustomerPhone)
+	}
+	if created.StaffID == nil || *created.StaffID != staffID {
+		t.Fatal("expected eligible staff to be auto-assigned")
+	}
+	if len(created.TrackingToken) < 32 {
+		t.Fatal("expected a secure tracking token")
+	}
+}
+
 type fakeBusinessRepo struct {
 	items         map[uuid.UUID]*business.Business
 	ratingUpdated bool
@@ -161,6 +197,25 @@ func (r *fakeBusinessRepo) FindByID(ctx context.Context, id uuid.UUID) (*busines
 		return nil, apperror.New(apperror.NotFound, "business not found")
 	}
 	return b, nil
+}
+
+func (r *fakeBusinessRepo) FindBySlug(ctx context.Context, slug string) (*business.Business, error) {
+	for _, item := range r.items {
+		if item.Slug == slug && item.Status == business.StatusActive {
+			return item, nil
+		}
+	}
+	return nil, apperror.New(apperror.NotFound, "business not found")
+}
+
+func (r *fakeBusinessRepo) ListByOwner(ctx context.Context, ownerID uuid.UUID) ([]business.Business, error) {
+	items := []business.Business{}
+	for _, item := range r.items {
+		if item.OwnerID == ownerID {
+			items = append(items, *item)
+		}
+	}
+	return items, nil
 }
 
 func (r *fakeBusinessRepo) Search(ctx context.Context, filter business.SearchFilter) ([]business.Business, int, error) {
@@ -196,6 +251,7 @@ func (r *fakeServiceRepo) FindByID(ctx context.Context, id uuid.UUID) (*service.
 func (r *fakeServiceRepo) ListByBusiness(ctx context.Context, businessID uuid.UUID, activeOnly bool) ([]service.Service, error) {
 	return nil, nil
 }
+func (r *fakeServiceRepo) SoftDelete(ctx context.Context, id uuid.UUID) error { return nil }
 
 type fakeStaffRepo struct {
 	items map[uuid.UUID]*staff.StaffMember
@@ -211,7 +267,13 @@ func (r *fakeStaffRepo) FindByID(ctx context.Context, id uuid.UUID) (*staff.Staf
 	return member, nil
 }
 func (r *fakeStaffRepo) ListByBusiness(ctx context.Context, businessID uuid.UUID, activeOnly bool) ([]staff.StaffMember, error) {
-	return nil, nil
+	items := []staff.StaffMember{}
+	for _, item := range r.items {
+		if item.BusinessID == businessID && (!activeOnly || item.Active) {
+			items = append(items, *item)
+		}
+	}
+	return items, nil
 }
 
 type fakeBookingRepo struct {

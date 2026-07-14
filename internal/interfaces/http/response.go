@@ -43,6 +43,8 @@ func fail(c *gin.Context, err error) {
 		status = http.StatusConflict
 	case apperror.Unavailable:
 		status = http.StatusServiceUnavailable
+	case apperror.RateLimited:
+		status = http.StatusTooManyRequests
 	}
 	message := apperror.MessageOf(err)
 	if status == http.StatusInternalServerError {

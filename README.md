@@ -69,6 +69,9 @@ make swagger
 - `JWT_ISSUER`: JWT issuer.
 - `ACCESS_TOKEN_TTL`: token lifetime, for example `24h`.
 - `CORS_ALLOWED_ORIGINS`: comma-separated allowed origins.
+- `CORS_ALLOW_ALL`: defaults to `true` for the frontend integration period; set to `false` to enforce `CORS_ALLOWED_ORIGINS`.
+- `PUBLIC_BASE_URL`: public API origin used to build uploaded image URLs.
+- `UPLOAD_DIR`: persistent image storage directory.
 
 ## Seed Users
 
@@ -90,6 +93,18 @@ curl -X POST http://localhost:8080/api/v1/auth/register \
 ```
 
 Admins are intentionally not self-registerable. Use the seeded `admin` user or create admins through an internal operational process.
+
+The primary business-owner flow uses a mocked mobile OTP. No SMS is sent and the code is always `12345`:
+
+```bash
+curl -X POST http://localhost:8080/api/v1/auth/otp/request \
+  -H 'Content-Type: application/json' \
+  -d '{"phone":"09121234567","purpose":"REGISTER"}'
+
+curl -X POST http://localhost:8080/api/v1/auth/otp/verify \
+  -H 'Content-Type: application/json' \
+  -d '{"phone":"09121234567","code":"12345","full_name":"Hora Owner","role":"BUSINESS_OWNER"}'
+```
 
 ## Test Booking Creation
 
@@ -118,12 +133,10 @@ curl -X POST http://localhost:8080/api/v1/bookings \
 
 Submitting another booking for the same staff member with an overlapping time range returns `409 CONFLICT`.
 
-## Extending Auth
+Customers can also book without an account through `POST /api/v1/public/bookings`. The response contains a tracking token used by the public view and cancel endpoints. Service prices are integer Iranian rials in the `price_rials` field.
 
-The auth module currently supports username/password plus JWT. To extend it:
+## Mock Integrations
 
-- Add login identifiers to the domain, such as `email`, `phone`, and `verified_at` columns.
-- Add OTP tables for challenges with hashed codes, expiry, attempts, and delivery channel.
-- Keep password, OTP, and OAuth flows as separate application methods that all issue the same JWT claims.
-- Add OAuth identities in a separate table keyed by provider and provider subject.
-- Preserve `auth.TokenIssuer` and `auth.PasswordHasher` interfaces so handlers and application services remain stable.
+- OTP challenges are persisted with expiry and attempt/request limits, but verification uses the fixed code `12345`.
+- SMS booking notifications use a no-op sender. Internal booking notifications are still persisted and available through `/api/v1/notifications`.
+- Images are stored in the persistent `uploads_data` Docker volume. Replace local storage with object storage before horizontal scaling.

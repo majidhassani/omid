@@ -3,7 +3,12 @@ package application
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"fmt"
 	"math/big"
+	"regexp"
 	"strings"
 	"time"
 
@@ -13,6 +18,8 @@ import (
 	"github.com/majid/omid-booking/internal/domain/business"
 	"github.com/majid/omid-booking/internal/domain/common"
 	"github.com/majid/omid-booking/internal/domain/favorite"
+	"github.com/majid/omid-booking/internal/domain/notification"
+	"github.com/majid/omid-booking/internal/domain/otp"
 	"github.com/majid/omid-booking/internal/domain/referral"
 	"github.com/majid/omid-booking/internal/domain/review"
 	"github.com/majid/omid-booking/internal/domain/service"
@@ -20,45 +27,53 @@ import (
 	"github.com/majid/omid-booking/internal/domain/user"
 	"github.com/majid/omid-booking/internal/shared/apperror"
 	"github.com/majid/omid-booking/internal/shared/pagination"
+	phoneutil "github.com/majid/omid-booking/internal/shared/phone"
 )
 
 type Services struct {
-	Auth     *AuthService
-	Business *BusinessService
-	Booking  *BookingService
-	Review   *ReviewService
-	Favorite *FavoriteService
-	Referral *ReferralService
-	Admin    *AdminService
+	Auth         *AuthService
+	Business     *BusinessService
+	Booking      *BookingService
+	Review       *ReviewService
+	Favorite     *FavoriteService
+	Referral     *ReferralService
+	Notification *NotificationService
+	Admin        *AdminService
 }
 
 type Repositories struct {
-	Users      user.Repository
-	Businesses business.Repository
-	Services   service.Repository
-	Staff      staff.Repository
-	Bookings   booking.Repository
-	Reviews    review.Repository
-	Favorites  favorite.Repository
-	Referrals  referral.Repository
+	Users         user.Repository
+	Businesses    business.Repository
+	Services      service.Repository
+	Staff         staff.Repository
+	Bookings      booking.Repository
+	Reviews       review.Repository
+	Favorites     favorite.Repository
+	Referrals     referral.Repository
+	OTPs          otp.Repository
+	Notifications notification.Repository
 }
 
-func NewServices(repos Repositories, hasher auth.PasswordHasher, issuer auth.TokenIssuer) Services {
+func NewServices(repos Repositories, hasher auth.PasswordHasher, issuer auth.TokenIssuer, sender notification.Sender) Services {
 	businessSvc := NewBusinessService(repos.Businesses, repos.Services, repos.Staff, repos.Bookings)
-	bookingSvc := NewBookingService(repos.Businesses, repos.Services, repos.Staff, repos.Bookings)
+	bookingSvc := NewBookingService(repos.Businesses, repos.Services, repos.Staff, repos.Bookings, BookingDependencies{
+		Users: repos.Users, Notifications: repos.Notifications, Sender: sender,
+	})
 	return Services{
-		Auth:     NewAuthService(repos.Users, hasher, issuer),
-		Business: businessSvc,
-		Booking:  bookingSvc,
-		Review:   NewReviewService(repos.Bookings, repos.Reviews, repos.Businesses),
-		Favorite: NewFavoriteService(repos.Businesses, repos.Favorites),
-		Referral: NewReferralService(repos.Businesses, repos.Referrals),
-		Admin:    NewAdminService(repos),
+		Auth:         NewAuthService(repos.Users, repos.OTPs, hasher, issuer),
+		Business:     businessSvc,
+		Booking:      bookingSvc,
+		Review:       NewReviewService(repos.Bookings, repos.Reviews, repos.Businesses),
+		Favorite:     NewFavoriteService(repos.Businesses, repos.Favorites),
+		Referral:     NewReferralService(repos.Businesses, repos.Referrals),
+		Notification: NewNotificationService(repos.Notifications),
+		Admin:        NewAdminService(repos),
 	}
 }
 
 type AuthService struct {
 	users  user.Repository
+	otps   otp.Repository
 	hasher auth.PasswordHasher
 	issuer auth.TokenIssuer
 }
@@ -81,8 +96,110 @@ type AuthResult struct {
 	Claims      auth.Claims `json:"claims"`
 }
 
-func NewAuthService(users user.Repository, hasher auth.PasswordHasher, issuer auth.TokenIssuer) *AuthService {
-	return &AuthService{users: users, hasher: hasher, issuer: issuer}
+func NewAuthService(users user.Repository, otps otp.Repository, hasher auth.PasswordHasher, issuer auth.TokenIssuer) *AuthService {
+	return &AuthService{users: users, otps: otps, hasher: hasher, issuer: issuer}
+}
+
+const mockOTPCode = "12345"
+
+type OTPRequestResult struct {
+	Phone     string      `json:"phone"`
+	Purpose   otp.Purpose `json:"purpose"`
+	ExpiresAt time.Time   `json:"expires_at"`
+	MockCode  string      `json:"mock_code"`
+}
+
+func (s *AuthService) RequestOTP(ctx context.Context, rawPhone string, purpose otp.Purpose) (*OTPRequestResult, error) {
+	if s.otps == nil {
+		return nil, apperror.New(apperror.Unavailable, "OTP service is not configured")
+	}
+	phone, err := phoneutil.NormalizeIran(rawPhone)
+	if err != nil {
+		return nil, err
+	}
+	if !purpose.Valid() {
+		return nil, apperror.New(apperror.Invalid, "purpose must be REGISTER or LOGIN")
+	}
+	now := time.Now().UTC()
+	count, err := s.otps.CountRecent(ctx, phone, now.Add(-10*time.Minute))
+	if err != nil {
+		return nil, err
+	}
+	if count >= 3 {
+		return nil, apperror.New(apperror.RateLimited, "OTP request limit reached; try again later")
+	}
+	sum := sha256.Sum256([]byte(mockOTPCode))
+	challenge := &otp.Challenge{ID: uuid.New(), Phone: phone, Purpose: purpose, CodeHash: hex.EncodeToString(sum[:]), ExpiresAt: now.Add(5 * time.Minute), CreatedAt: now}
+	if err := s.otps.Create(ctx, challenge); err != nil {
+		return nil, err
+	}
+	return &OTPRequestResult{Phone: phone, Purpose: purpose, ExpiresAt: challenge.ExpiresAt, MockCode: mockOTPCode}, nil
+}
+
+func (s *AuthService) VerifyOTP(ctx context.Context, rawPhone, code, fullName string, role user.Role) (*AuthResult, error) {
+	if s.otps == nil {
+		return nil, apperror.New(apperror.Unavailable, "OTP service is not configured")
+	}
+	phone, err := phoneutil.NormalizeIran(rawPhone)
+	if err != nil {
+		return nil, err
+	}
+	challenge, err := s.otps.FindLatest(ctx, phone)
+	if err != nil {
+		return nil, apperror.New(apperror.Unauthenticated, "OTP was not requested")
+	}
+	now := time.Now().UTC()
+	if now.After(challenge.ExpiresAt) {
+		return nil, apperror.New(apperror.Unauthenticated, "OTP code has expired")
+	}
+	if challenge.Attempts >= 5 {
+		return nil, apperror.New(apperror.RateLimited, "too many failed OTP attempts")
+	}
+	sum := sha256.Sum256([]byte(strings.TrimSpace(code)))
+	if hex.EncodeToString(sum[:]) != challenge.CodeHash {
+		_ = s.otps.IncrementAttempts(ctx, challenge.ID)
+		return nil, apperror.New(apperror.Unauthenticated, "invalid OTP code")
+	}
+	if role == "" {
+		role = user.RoleBusinessOwner
+	}
+	if role != user.RoleBusinessOwner {
+		return nil, apperror.New(apperror.Invalid, "OTP flow supports BUSINESS_OWNER role")
+	}
+	u, err := s.users.FindByPhone(ctx, phone)
+	if err != nil {
+		if apperror.KindOf(err) != apperror.NotFound {
+			return nil, err
+		}
+		if challenge.Purpose == otp.PurposeLogin {
+			return nil, apperror.New(apperror.Unauthenticated, "account not found")
+		}
+		if strings.TrimSpace(fullName) == "" {
+			return nil, apperror.New(apperror.Invalid, "full_name is required for registration")
+		}
+		u, err = user.NewWithPhone(phone, fullName, role)
+		if err != nil {
+			return nil, err
+		}
+		if err := s.users.Create(ctx, u); err != nil {
+			return nil, err
+		}
+	} else {
+		if u.Role != user.RoleBusinessOwner {
+			return nil, apperror.New(apperror.Forbidden, "phone belongs to an unsupported account role")
+		}
+		if err := s.users.UpdateOTPProfile(ctx, u.ID, fullName, now); err != nil {
+			return nil, err
+		}
+		u, err = s.users.FindByID(ctx, u.ID)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if err := s.otps.MarkVerified(ctx, challenge.ID, now); err != nil {
+		return nil, err
+	}
+	return s.issue(ctx, *u)
 }
 
 func (s *AuthService) Register(ctx context.Context, input RegisterInput) (*AuthResult, error) {
@@ -153,6 +270,7 @@ type BusinessService struct {
 
 type CreateBusinessInput struct {
 	OwnerID          *uuid.UUID
+	Slug             string
 	Name             string
 	Description      string
 	Category         string
@@ -163,10 +281,12 @@ type CreateBusinessInput struct {
 	CoverImageURL    string
 	GalleryImageURLs []string
 	WorkingHours     []common.WorkingPeriod
+	Timezone         string
 	Status           business.Status
 }
 
 type UpdateBusinessInput struct {
+	Slug             *string
 	Name             *string
 	Description      *string
 	Category         *string
@@ -177,6 +297,7 @@ type UpdateBusinessInput struct {
 	CoverImageURL    *string
 	GalleryImageURLs []string
 	WorkingHours     []common.WorkingPeriod
+	Timezone         *string
 	Status           *business.Status
 }
 
@@ -184,7 +305,15 @@ type CreateServiceInput struct {
 	Name            string
 	Description     string
 	DurationMinutes int
-	PriceCents      int64
+	PriceRials      int64
+	Active          *bool
+}
+
+type UpdateServiceInput struct {
+	Name            *string
+	Description     *string
+	DurationMinutes *int
+	PriceRials      *int64
 	Active          *bool
 }
 
@@ -218,11 +347,25 @@ func (s *BusinessService) CreateBusiness(ctx context.Context, actorID uuid.UUID,
 	if err != nil {
 		return nil, err
 	}
+	slug, err := validateSlug(input.Slug)
+	if err != nil {
+		return nil, err
+	}
+	b.Slug = slug
+	if input.Timezone != "" {
+		b.Timezone = strings.TrimSpace(input.Timezone)
+	}
+	if _, err := time.LoadLocation(b.Timezone); err != nil {
+		return nil, apperror.New(apperror.Invalid, "invalid IANA timezone")
+	}
 	b.CoverImageURL = strings.TrimSpace(input.CoverImageURL)
 	if input.GalleryImageURLs != nil {
 		b.GalleryImageURLs = input.GalleryImageURLs
 	}
 	if len(input.WorkingHours) > 0 {
+		if err := common.ValidateWorkingHours(input.WorkingHours); err != nil {
+			return nil, err
+		}
 		b.WorkingHours = input.WorkingHours
 	}
 	if actorRole == user.RoleAdmin && input.Status.Valid() {
@@ -246,6 +389,13 @@ func (s *BusinessService) UpdateBusiness(ctx context.Context, actorID uuid.UUID,
 	b, err := s.requireBusinessManager(ctx, actorID, actorRole, id)
 	if err != nil {
 		return nil, err
+	}
+	if input.Slug != nil {
+		slug, err := validateSlug(*input.Slug)
+		if err != nil {
+			return nil, err
+		}
+		b.Slug = slug
 	}
 	if input.Name != nil {
 		b.Name = strings.TrimSpace(*input.Name)
@@ -275,7 +425,17 @@ func (s *BusinessService) UpdateBusiness(ctx context.Context, actorID uuid.UUID,
 		b.GalleryImageURLs = input.GalleryImageURLs
 	}
 	if input.WorkingHours != nil {
+		if err := common.ValidateWorkingHours(input.WorkingHours); err != nil {
+			return nil, err
+		}
 		b.WorkingHours = input.WorkingHours
+	}
+	if input.Timezone != nil {
+		zone := strings.TrimSpace(*input.Timezone)
+		if _, err := time.LoadLocation(zone); err != nil {
+			return nil, apperror.New(apperror.Invalid, "invalid IANA timezone")
+		}
+		b.Timezone = zone
 	}
 	if input.Status != nil {
 		if actorRole != user.RoleAdmin {
@@ -297,7 +457,7 @@ func (s *BusinessService) CreateService(ctx context.Context, actorID uuid.UUID, 
 	if _, err := s.requireBusinessManager(ctx, actorID, actorRole, businessID); err != nil {
 		return nil, err
 	}
-	svc, err := service.New(businessID, input.Name, input.Description, input.DurationMinutes, input.PriceCents)
+	svc, err := service.New(businessID, input.Name, input.Description, input.DurationMinutes, input.PriceRials)
 	if err != nil {
 		return nil, err
 	}
@@ -310,8 +470,107 @@ func (s *BusinessService) CreateService(ctx context.Context, actorID uuid.UUID, 
 	return svc, nil
 }
 
+func (s *BusinessService) UpdateService(ctx context.Context, actorID uuid.UUID, actorRole user.Role, businessID, serviceID uuid.UUID, input UpdateServiceInput) (*service.Service, error) {
+	if _, err := s.requireBusinessManager(ctx, actorID, actorRole, businessID); err != nil {
+		return nil, err
+	}
+	svc, err := s.services.FindByID(ctx, serviceID)
+	if err != nil {
+		return nil, err
+	}
+	if svc.BusinessID != businessID {
+		return nil, apperror.New(apperror.NotFound, "service not found")
+	}
+	if input.Name != nil {
+		svc.Name = strings.TrimSpace(*input.Name)
+		if svc.Name == "" {
+			return nil, apperror.New(apperror.Invalid, "service name is required")
+		}
+	}
+	if input.Description != nil {
+		svc.Description = strings.TrimSpace(*input.Description)
+	}
+	if input.DurationMinutes != nil {
+		if *input.DurationMinutes <= 0 {
+			return nil, apperror.New(apperror.Invalid, "service duration must be positive")
+		}
+		svc.DurationMinutes = *input.DurationMinutes
+	}
+	if input.PriceRials != nil {
+		if *input.PriceRials < 0 {
+			return nil, apperror.New(apperror.Invalid, "service price cannot be negative")
+		}
+		svc.PriceRials = *input.PriceRials
+	}
+	if input.Active != nil {
+		svc.Active = *input.Active
+	}
+	svc.UpdatedAt = time.Now().UTC()
+	if err := s.services.Update(ctx, svc); err != nil {
+		return nil, err
+	}
+	return svc, nil
+}
+
+func (s *BusinessService) DeleteService(ctx context.Context, actorID uuid.UUID, actorRole user.Role, businessID, serviceID uuid.UUID) error {
+	if _, err := s.requireBusinessManager(ctx, actorID, actorRole, businessID); err != nil {
+		return err
+	}
+	svc, err := s.services.FindByID(ctx, serviceID)
+	if err != nil {
+		return err
+	}
+	if svc.BusinessID != businessID {
+		return apperror.New(apperror.NotFound, "service not found")
+	}
+	return s.services.SoftDelete(ctx, serviceID)
+}
+
 func (s *BusinessService) ListServices(ctx context.Context, businessID uuid.UUID, activeOnly bool) ([]service.Service, error) {
 	return s.services.ListByBusiness(ctx, businessID, activeOnly)
+}
+
+type PublicBusiness struct {
+	Business *business.Business  `json:"business"`
+	Services []service.Service   `json:"services"`
+	Staff    []staff.StaffMember `json:"staff"`
+}
+
+func (s *BusinessService) GetPublicBusiness(ctx context.Context, slug string) (*PublicBusiness, error) {
+	b, err := s.businesses.FindBySlug(ctx, strings.ToLower(strings.TrimSpace(slug)))
+	if err != nil {
+		return nil, err
+	}
+	services, err := s.services.ListByBusiness(ctx, b.ID, true)
+	if err != nil {
+		return nil, err
+	}
+	members, err := s.staff.ListByBusiness(ctx, b.ID, true)
+	if err != nil {
+		return nil, err
+	}
+	return &PublicBusiness{Business: b, Services: services, Staff: members}, nil
+}
+
+func (s *BusinessService) ListMyBusinesses(ctx context.Context, actorID uuid.UUID, actorRole user.Role) ([]business.Business, error) {
+	if actorRole != user.RoleBusinessOwner && actorRole != user.RoleAdmin {
+		return nil, apperror.New(apperror.Forbidden, "business owner role required")
+	}
+	return s.businesses.ListByOwner(ctx, actorID)
+}
+
+var slugPattern = regexp.MustCompile(`^[a-z0-9]+(?:-[a-z0-9]+)*$`)
+var reservedSlugs = map[string]struct{}{"admin": {}, "api": {}, "dashboard": {}, "swagger": {}, "uploads": {}, "auth": {}}
+
+func validateSlug(raw string) (string, error) {
+	slug := strings.ToLower(strings.TrimSpace(raw))
+	if len(slug) < 3 || len(slug) > 80 || !slugPattern.MatchString(slug) {
+		return "", apperror.New(apperror.Invalid, "slug must be 3-80 lowercase letters, numbers, or hyphens")
+	}
+	if _, reserved := reservedSlugs[slug]; reserved {
+		return "", apperror.New(apperror.Invalid, "slug is reserved")
+	}
+	return slug, nil
 }
 
 func (s *BusinessService) CreateStaff(ctx context.Context, actorID uuid.UUID, actorRole user.Role, businessID uuid.UUID, input CreateStaffInput) (*staff.StaffMember, error) {
@@ -374,12 +633,16 @@ func (s *BusinessService) AvailableSlots(ctx context.Context, businessID, servic
 	}
 	slots := []Slot{}
 	now := time.Now().UTC()
+	loc, err := businessLocation(b.Timezone)
+	if err != nil {
+		return nil, err
+	}
+	businessOpen, businessClose, businessBoundsErr := common.BoundsForDate(b.WorkingHours, date, loc)
+	if businessBoundsErr != nil {
+		return slots, nil
+	}
 	if len(staffCandidates) == 0 {
-		open, closeAt, err := common.BoundsForDate(b.WorkingHours, date, time.UTC)
-		if err != nil {
-			return slots, nil
-		}
-		for _, slot := range generateSlots(open, closeAt, svc.DurationMinutes, nil, nil) {
+		for _, slot := range generateSlots(businessOpen, businessClose, svc.DurationMinutes, nil, nil) {
 			if slot.StartTime.After(now) {
 				slots = append(slots, slot)
 			}
@@ -390,8 +653,17 @@ func (s *BusinessService) AvailableSlots(ctx context.Context, businessID, servic
 		if member.BusinessID != businessID || !member.Active || !member.CanPerform(serviceID) {
 			continue
 		}
-		open, closeAt, err := common.BoundsForDate(member.WorkingHours, date, time.UTC)
+		open, closeAt, err := common.BoundsForDate(member.WorkingHours, date, loc)
 		if err != nil {
+			continue
+		}
+		if open.Before(businessOpen) {
+			open = businessOpen
+		}
+		if closeAt.After(businessClose) {
+			closeAt = businessClose
+		}
+		if !closeAt.After(open) {
 			continue
 		}
 		memberID := member.ID
@@ -406,6 +678,17 @@ func (s *BusinessService) AvailableSlots(ctx context.Context, businessID, servic
 		}
 	}
 	return slots, nil
+}
+
+func businessLocation(zone string) (*time.Location, error) {
+	if strings.TrimSpace(zone) == "" {
+		return time.UTC, nil
+	}
+	loc, err := time.LoadLocation(zone)
+	if err != nil {
+		return nil, apperror.New(apperror.Internal, "business timezone is invalid")
+	}
+	return loc, nil
 }
 
 func generateSlots(open, closeAt time.Time, durationMinutes int, staffID *uuid.UUID, blocked func(start, end time.Time) bool) []Slot {
@@ -438,25 +721,62 @@ func (s *BusinessService) requireBusinessManager(ctx context.Context, actorID uu
 }
 
 type BookingService struct {
-	businesses business.Repository
-	services   service.Repository
-	staff      staff.Repository
-	bookings   booking.Repository
+	businesses    business.Repository
+	services      service.Repository
+	staff         staff.Repository
+	bookings      booking.Repository
+	users         user.Repository
+	notifications notification.Repository
+	sender        notification.Sender
+}
+
+type BookingDependencies struct {
+	Users         user.Repository
+	Notifications notification.Repository
+	Sender        notification.Sender
 }
 
 type CreateBookingInput struct {
-	BusinessID uuid.UUID
-	ServiceID  uuid.UUID
-	StaffID    *uuid.UUID
-	StartTime  time.Time
-	Notes      string
+	BusinessID    uuid.UUID
+	ServiceID     uuid.UUID
+	StaffID       *uuid.UUID
+	StartTime     time.Time
+	Notes         string
+	CustomerName  string
+	CustomerPhone string
 }
 
-func NewBookingService(businesses business.Repository, services service.Repository, staff staff.Repository, bookings booking.Repository) *BookingService {
-	return &BookingService{businesses: businesses, services: services, staff: staff, bookings: bookings}
+func NewBookingService(businesses business.Repository, services service.Repository, staffRepo staff.Repository, bookings booking.Repository, dependencies ...BookingDependencies) *BookingService {
+	s := &BookingService{businesses: businesses, services: services, staff: staffRepo, bookings: bookings}
+	if len(dependencies) > 0 {
+		s.users = dependencies[0].Users
+		s.notifications = dependencies[0].Notifications
+		s.sender = dependencies[0].Sender
+	}
+	return s
 }
 
 func (s *BookingService) CreateBooking(ctx context.Context, customerID uuid.UUID, input CreateBookingInput) (*booking.Booking, error) {
+	return s.create(ctx, &customerID, input, "")
+}
+
+func (s *BookingService) CreateGuestBooking(ctx context.Context, input CreateBookingInput) (*booking.Booking, error) {
+	phone, err := phoneutil.NormalizeIran(input.CustomerPhone)
+	if err != nil {
+		return nil, err
+	}
+	input.CustomerPhone = phone
+	if strings.TrimSpace(input.CustomerName) == "" {
+		return nil, apperror.New(apperror.Invalid, "customer_name is required")
+	}
+	token, err := secureToken()
+	if err != nil {
+		return nil, err
+	}
+	return s.create(ctx, nil, input, token)
+}
+
+func (s *BookingService) create(ctx context.Context, customerID *uuid.UUID, input CreateBookingInput, trackingToken string) (*booking.Booking, error) {
 	b, err := s.businesses.FindByID(ctx, input.BusinessID)
 	if err != nil {
 		return nil, err
@@ -471,7 +791,16 @@ func (s *BookingService) CreateBooking(ctx context.Context, customerID uuid.UUID
 	if svc.BusinessID != input.BusinessID || !svc.Active {
 		return nil, apperror.New(apperror.Invalid, "service is not available for this business")
 	}
+	loc, err := businessLocation(b.Timezone)
+	if err != nil {
+		return nil, err
+	}
+	businessOpen, businessClose, err := common.BoundsForDate(b.WorkingHours, input.StartTime, loc)
+	if err != nil {
+		return nil, err
+	}
 	workingHours := b.WorkingHours
+	staffID := input.StaffID
 	if input.StaffID != nil {
 		member, err := s.staff.FindByID(ctx, *input.StaffID)
 		if err != nil {
@@ -484,20 +813,58 @@ func (s *BookingService) CreateBooking(ctx context.Context, customerID uuid.UUID
 			return nil, apperror.New(apperror.Invalid, "staff member is not assigned to this service")
 		}
 		workingHours = member.WorkingHours
+	} else {
+		members, err := s.staff.ListByBusiness(ctx, input.BusinessID, true)
+		if err != nil {
+			return nil, err
+		}
+		end := input.StartTime.Add(time.Duration(svc.DurationMinutes) * time.Minute)
+		eligible := 0
+		for _, member := range members {
+			if !member.CanPerform(input.ServiceID) {
+				continue
+			}
+			eligible++
+			open, closeAt, boundsErr := common.BoundsForDate(member.WorkingHours, input.StartTime, loc)
+			if boundsErr != nil || input.StartTime.Before(open) || end.After(closeAt) {
+				continue
+			}
+			conflict, conflictErr := s.bookings.HasStaffConflict(ctx, member.ID, input.StartTime.UTC(), end.UTC(), nil)
+			if conflictErr != nil {
+				return nil, conflictErr
+			}
+			if !conflict {
+				id := member.ID
+				staffID = &id
+				workingHours = member.WorkingHours
+				break
+			}
+		}
+		if eligible > 0 && staffID == nil {
+			return nil, apperror.New(apperror.Conflict, "no staff member is available in this time range")
+		}
 	}
-	newBooking, err := booking.New(customerID, input.BusinessID, input.ServiceID, input.StaffID, input.StartTime, svc.DurationMinutes, input.Notes)
+	var newBooking *booking.Booking
+	if customerID == nil {
+		newBooking, err = booking.NewGuest(input.BusinessID, input.ServiceID, staffID, input.StartTime, svc.DurationMinutes, input.CustomerName, input.CustomerPhone, input.Notes, trackingToken)
+	} else {
+		newBooking, err = booking.New(customerID, input.BusinessID, input.ServiceID, staffID, input.StartTime, svc.DurationMinutes, input.Notes)
+	}
 	if err != nil {
 		return nil, err
 	}
-	open, closeAt, err := common.BoundsForDate(workingHours, newBooking.StartTime, time.UTC)
+	open, closeAt, err := common.BoundsForDate(workingHours, newBooking.StartTime, loc)
 	if err != nil {
 		return nil, err
 	}
 	if newBooking.StartTime.Before(open) || newBooking.EndTime.After(closeAt) {
 		return nil, apperror.New(apperror.Invalid, "booking time is outside working hours")
 	}
-	if input.StaffID != nil {
-		conflict, err := s.bookings.HasStaffConflict(ctx, *input.StaffID, newBooking.StartTime, newBooking.EndTime, nil)
+	if newBooking.StartTime.Before(businessOpen) || newBooking.EndTime.After(businessClose) {
+		return nil, apperror.New(apperror.Invalid, "booking time is outside business working hours")
+	}
+	if staffID != nil {
+		conflict, err := s.bookings.HasStaffConflict(ctx, *staffID, newBooking.StartTime, newBooking.EndTime, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -508,7 +875,64 @@ func (s *BookingService) CreateBooking(ctx context.Context, customerID uuid.UUID
 	if err := s.bookings.Create(ctx, newBooking); err != nil {
 		return nil, err
 	}
+	newBooking.Service = &booking.Reference{ID: svc.ID, Name: svc.Name}
+	if customerID == nil {
+		s.notifyGuestBooking(ctx, b, svc, newBooking)
+	}
 	return newBooking, nil
+}
+
+func secureToken() (string, error) {
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		return "", apperror.Wrap(apperror.Internal, "could not generate tracking token", err)
+	}
+	return base64.RawURLEncoding.EncodeToString(raw), nil
+}
+
+func (s *BookingService) notifyGuestBooking(ctx context.Context, b *business.Business, svc *service.Service, bk *booking.Booking) {
+	message := fmt.Sprintf("رزرو جدید: %s، %s، %s", bk.CustomerName, svc.Name, bk.StartTime.Format(time.RFC3339))
+	if s.notifications != nil {
+		item := &notification.Notification{ID: uuid.New(), UserID: b.OwnerID, Type: "BOOKING_CREATED", Title: "رزرو جدید", Message: message,
+			Data: map[string]any{"booking_id": bk.ID.String(), "service_id": svc.ID.String()}, CreatedAt: time.Now().UTC()}
+		_ = s.notifications.Create(ctx, item)
+	}
+	if s.sender != nil {
+		phone := ""
+		if s.users != nil {
+			if owner, err := s.users.FindByID(ctx, b.OwnerID); err == nil {
+				phone = owner.Phone
+			}
+		}
+		msg := notification.BookingMessage{RecipientPhone: phone, CustomerName: bk.CustomerName, ServiceName: svc.Name, StartTime: bk.StartTime}
+		go func() { _ = s.sender.SendBookingCreated(context.Background(), msg) }()
+	}
+}
+
+func (s *BookingService) GetGuestBooking(ctx context.Context, bookingID uuid.UUID, token string) (*booking.Booking, error) {
+	bk, err := s.bookings.FindByID(ctx, bookingID)
+	if err != nil {
+		return nil, err
+	}
+	if bk.TrackingToken == "" || strings.TrimSpace(token) == "" || bk.TrackingToken != strings.TrimSpace(token) {
+		return nil, apperror.New(apperror.Forbidden, "invalid tracking token")
+	}
+	bk.TrackingToken = ""
+	return bk, nil
+}
+
+func (s *BookingService) CancelGuestBooking(ctx context.Context, bookingID uuid.UUID, token string) (*booking.Booking, error) {
+	bk, err := s.GetGuestBooking(ctx, bookingID, token)
+	if err != nil {
+		return nil, err
+	}
+	if err := bk.Cancel(booking.StatusCancelledByCustomer); err != nil {
+		return nil, err
+	}
+	if err := s.bookings.UpdateStatus(ctx, bk.ID, bk.Status); err != nil {
+		return nil, err
+	}
+	return bk, nil
 }
 
 func (s *BookingService) CancelBooking(ctx context.Context, actorID uuid.UUID, actorRole user.Role, bookingID uuid.UUID) (*booking.Booking, error) {
@@ -516,13 +940,17 @@ func (s *BookingService) CancelBooking(ctx context.Context, actorID uuid.UUID, a
 	if err != nil {
 		return nil, err
 	}
-	allowed := actorRole == user.RoleAdmin || bk.CustomerID == actorID
+	allowed := actorRole == user.RoleAdmin || (bk.CustomerID != nil && *bk.CustomerID == actorID)
+	cancelStatus := booking.StatusCancelledByCustomer
 	if !allowed && actorRole == user.RoleBusinessOwner {
 		b, err := s.businesses.FindByID(ctx, bk.BusinessID)
 		if err != nil {
 			return nil, err
 		}
 		allowed = b.OwnerID == actorID
+		if allowed {
+			cancelStatus = booking.StatusCancelledByBusiness
+		}
 	}
 	if !allowed && actorRole == user.RoleStaff && bk.StaffID != nil {
 		member, err := s.staff.FindByID(ctx, *bk.StaffID)
@@ -530,16 +958,48 @@ func (s *BookingService) CancelBooking(ctx context.Context, actorID uuid.UUID, a
 			return nil, err
 		}
 		allowed = member.UserID != nil && *member.UserID == actorID
+		if allowed {
+			cancelStatus = booking.StatusCancelledByBusiness
+		}
 	}
 	if !allowed {
 		return nil, apperror.New(apperror.Forbidden, "not allowed to cancel this booking")
 	}
-	if err := bk.Cancel(); err != nil {
+	if err := bk.Cancel(cancelStatus); err != nil {
 		return nil, err
 	}
 	if err := s.bookings.UpdateStatus(ctx, bk.ID, bk.Status); err != nil {
 		return nil, err
 	}
+	return bk, nil
+}
+
+func (s *BookingService) UpdateBusinessBookingStatus(ctx context.Context, actorID uuid.UUID, actorRole user.Role, businessID, bookingID uuid.UUID, status booking.Status) (*booking.Booking, error) {
+	b, err := s.businesses.FindByID(ctx, businessID)
+	if err != nil {
+		return nil, err
+	}
+	if actorRole != user.RoleAdmin && (actorRole != user.RoleBusinessOwner || b.OwnerID != actorID) {
+		return nil, apperror.New(apperror.Forbidden, "not allowed to manage this booking")
+	}
+	if !status.Valid() || status == booking.StatusCancelledByCustomer || status == booking.StatusPending {
+		return nil, apperror.New(apperror.Invalid, "invalid business booking status")
+	}
+	bk, err := s.bookings.FindByID(ctx, bookingID)
+	if err != nil {
+		return nil, err
+	}
+	if bk.BusinessID != businessID {
+		return nil, apperror.New(apperror.NotFound, "booking not found")
+	}
+	if bk.Status == booking.StatusCompleted || bk.Status == booking.StatusCancelledByCustomer || bk.Status == booking.StatusCancelledByBusiness || bk.Status == booking.StatusNoShow {
+		return nil, apperror.New(apperror.Invalid, "booking status is final")
+	}
+	if err := s.bookings.UpdateStatus(ctx, bookingID, status); err != nil {
+		return nil, err
+	}
+	bk.Status = status
+	bk.UpdatedAt = time.Now().UTC()
 	return bk, nil
 }
 
@@ -701,6 +1161,26 @@ func (s *ReferralService) uniqueReferralCode(ctx context.Context) (string, error
 
 type AdminService struct {
 	repos Repositories
+}
+
+type NotificationService struct{ repository notification.Repository }
+
+func NewNotificationService(repository notification.Repository) *NotificationService {
+	return &NotificationService{repository: repository}
+}
+
+func (s *NotificationService) List(ctx context.Context, userID uuid.UUID) ([]notification.Notification, error) {
+	if s == nil || s.repository == nil {
+		return []notification.Notification{}, nil
+	}
+	return s.repository.ListByUser(ctx, userID)
+}
+
+func (s *NotificationService) MarkRead(ctx context.Context, userID, notificationID uuid.UUID) error {
+	if s == nil || s.repository == nil {
+		return apperror.New(apperror.Unavailable, "notifications are not configured")
+	}
+	return s.repository.MarkRead(ctx, notificationID, userID)
 }
 
 func NewAdminService(repos Repositories) *AdminService {

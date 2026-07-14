@@ -12,7 +12,7 @@ func TestCanReviewOnlyCompletedOwnBooking(t *testing.T) {
 	customerID := uuid.New()
 	b := booking.Booking{
 		ID:         uuid.New(),
-		CustomerID: customerID,
+		CustomerID: &customerID,
 		BusinessID: uuid.New(),
 		ServiceID:  uuid.New(),
 		StartTime:  time.Now().Add(-2 * time.Hour),

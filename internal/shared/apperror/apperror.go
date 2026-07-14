@@ -16,6 +16,7 @@ const (
 	Internal        Kind = "INTERNAL"
 	Unavailable     Kind = "UNAVAILABLE"
 	Unauthenticated Kind = "UNAUTHENTICATED"
+	RateLimited     Kind = "RATE_LIMITED"
 )
 
 type Error struct {

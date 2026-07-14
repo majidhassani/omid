@@ -1,6 +1,9 @@
 package httpapi
 
 import (
+	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -8,16 +11,20 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/majid/omid-booking/internal/application"
+	"github.com/majid/omid-booking/internal/domain/booking"
 	"github.com/majid/omid-booking/internal/domain/business"
 	"github.com/majid/omid-booking/internal/domain/common"
+	"github.com/majid/omid-booking/internal/domain/otp"
 	"github.com/majid/omid-booking/internal/domain/review"
 	"github.com/majid/omid-booking/internal/domain/user"
 	"github.com/majid/omid-booking/internal/shared/apperror"
+	"github.com/majid/omid-booking/internal/shared/config"
 	"github.com/majid/omid-booking/internal/shared/pagination"
 )
 
 type handler struct {
 	services application.Services
+	cfg      config.Config
 }
 
 func (h handler) health(c *gin.Context) {
@@ -72,6 +79,44 @@ func (h handler) login(c *gin.Context) {
 	ok(c, "logged in", result, nil)
 }
 
+type otpRequest struct {
+	Phone   string      `json:"phone" binding:"required"`
+	Purpose otp.Purpose `json:"purpose" binding:"required,oneof=REGISTER LOGIN"`
+}
+
+func (h handler) requestOTP(c *gin.Context) {
+	var req otpRequest
+	if !bind(c, &req) {
+		return
+	}
+	result, err := h.services.Auth.RequestOTP(c.Request.Context(), req.Phone, req.Purpose)
+	if err != nil {
+		fail(c, err)
+		return
+	}
+	ok(c, "OTP created by mock provider", result, nil)
+}
+
+type otpVerifyRequest struct {
+	Phone    string    `json:"phone" binding:"required"`
+	Code     string    `json:"code" binding:"required"`
+	FullName string    `json:"full_name" binding:"max=120"`
+	Role     user.Role `json:"role" binding:"omitempty,oneof=BUSINESS_OWNER"`
+}
+
+func (h handler) verifyOTP(c *gin.Context) {
+	var req otpVerifyRequest
+	if !bind(c, &req) {
+		return
+	}
+	result, err := h.services.Auth.VerifyOTP(c.Request.Context(), req.Phone, req.Code, req.FullName, req.Role)
+	if err != nil {
+		fail(c, err)
+		return
+	}
+	ok(c, "phone verified", result, nil)
+}
+
 func (h handler) me(c *gin.Context) {
 	id, _, okActor := actor(c)
 	if !okActor {
@@ -87,6 +132,7 @@ func (h handler) me(c *gin.Context) {
 
 type createBusinessRequest struct {
 	OwnerID          *uuid.UUID             `json:"owner_id"`
+	Slug             string                 `json:"slug" binding:"required"`
 	Name             string                 `json:"name" binding:"required,max=160"`
 	Description      string                 `json:"description" binding:"max=2000"`
 	Category         string                 `json:"category" binding:"required,max=80"`
@@ -97,6 +143,7 @@ type createBusinessRequest struct {
 	CoverImageURL    string                 `json:"cover_image_url" binding:"omitempty,url"`
 	GalleryImageURLs []string               `json:"gallery_image_urls"`
 	WorkingHours     []common.WorkingPeriod `json:"working_hours"`
+	Timezone         string                 `json:"timezone" binding:"omitempty,max=80"`
 	Status           business.Status        `json:"status"`
 }
 
@@ -111,6 +158,7 @@ func (h handler) createBusiness(c *gin.Context) {
 	}
 	b, err := h.services.Business.CreateBusiness(c.Request.Context(), actorID, role, application.CreateBusinessInput{
 		OwnerID:          req.OwnerID,
+		Slug:             req.Slug,
 		Name:             req.Name,
 		Description:      req.Description,
 		Category:         req.Category,
@@ -121,6 +169,7 @@ func (h handler) createBusiness(c *gin.Context) {
 		CoverImageURL:    req.CoverImageURL,
 		GalleryImageURLs: req.GalleryImageURLs,
 		WorkingHours:     req.WorkingHours,
+		Timezone:         req.Timezone,
 		Status:           req.Status,
 	})
 	if err != nil {
@@ -185,7 +234,30 @@ func (h handler) getBusiness(c *gin.Context) {
 	ok(c, "business details", gin.H{"business": b, "services": services, "staff": staffMembers}, nil)
 }
 
+func (h handler) getPublicBusiness(c *gin.Context) {
+	result, err := h.services.Business.GetPublicBusiness(c.Request.Context(), c.Param("slug"))
+	if err != nil {
+		fail(c, err)
+		return
+	}
+	ok(c, "public business", result, nil)
+}
+
+func (h handler) listMyBusinesses(c *gin.Context) {
+	actorID, role, okActor := actor(c)
+	if !okActor {
+		return
+	}
+	items, err := h.services.Business.ListMyBusinesses(c.Request.Context(), actorID, role)
+	if err != nil {
+		fail(c, err)
+		return
+	}
+	ok(c, "my businesses", gin.H{"items": items}, nil)
+}
+
 type updateBusinessRequest struct {
+	Slug             *string                `json:"slug"`
 	Name             *string                `json:"name"`
 	Description      *string                `json:"description"`
 	Category         *string                `json:"category"`
@@ -196,6 +268,7 @@ type updateBusinessRequest struct {
 	CoverImageURL    *string                `json:"cover_image_url"`
 	GalleryImageURLs []string               `json:"gallery_image_urls"`
 	WorkingHours     []common.WorkingPeriod `json:"working_hours"`
+	Timezone         *string                `json:"timezone"`
 	Status           *business.Status       `json:"status"`
 }
 
@@ -213,6 +286,7 @@ func (h handler) updateBusiness(c *gin.Context) {
 		return
 	}
 	b, err := h.services.Business.UpdateBusiness(c.Request.Context(), actorID, role, businessID, application.UpdateBusinessInput{
+		Slug:             req.Slug,
 		Name:             req.Name,
 		Description:      req.Description,
 		Category:         req.Category,
@@ -223,6 +297,7 @@ func (h handler) updateBusiness(c *gin.Context) {
 		CoverImageURL:    req.CoverImageURL,
 		GalleryImageURLs: req.GalleryImageURLs,
 		WorkingHours:     req.WorkingHours,
+		Timezone:         req.Timezone,
 		Status:           req.Status,
 	})
 	if err != nil {
@@ -236,7 +311,7 @@ type createServiceRequest struct {
 	Name            string `json:"name" binding:"required,max=160"`
 	Description     string `json:"description" binding:"max=1000"`
 	DurationMinutes int    `json:"duration_minutes" binding:"required,min=5,max=1440"`
-	PriceCents      int64  `json:"price_cents" binding:"min=0"`
+	PriceRials      int64  `json:"price_rials" binding:"min=0"`
 	Active          *bool  `json:"active"`
 }
 
@@ -257,7 +332,7 @@ func (h handler) createService(c *gin.Context) {
 		Name:            req.Name,
 		Description:     req.Description,
 		DurationMinutes: req.DurationMinutes,
-		PriceCents:      req.PriceCents,
+		PriceRials:      req.PriceRials,
 		Active:          req.Active,
 	})
 	if err != nil {
@@ -265,6 +340,61 @@ func (h handler) createService(c *gin.Context) {
 		return
 	}
 	created(c, "service created", svc)
+}
+
+type updateServiceRequest struct {
+	Name            *string `json:"name"`
+	Description     *string `json:"description"`
+	DurationMinutes *int    `json:"duration_minutes"`
+	PriceRials      *int64  `json:"price_rials"`
+	Active          *bool   `json:"active"`
+}
+
+func (h handler) updateService(c *gin.Context) {
+	actorID, role, okActor := actor(c)
+	if !okActor {
+		return
+	}
+	businessID, okParam := uuidParam(c, "business_id")
+	if !okParam {
+		return
+	}
+	serviceID, okParam := uuidParam(c, "service_id")
+	if !okParam {
+		return
+	}
+	var req updateServiceRequest
+	if !bind(c, &req) {
+		return
+	}
+	item, err := h.services.Business.UpdateService(c.Request.Context(), actorID, role, businessID, serviceID, application.UpdateServiceInput{
+		Name: req.Name, Description: req.Description, DurationMinutes: req.DurationMinutes, PriceRials: req.PriceRials, Active: req.Active,
+	})
+	if err != nil {
+		fail(c, err)
+		return
+	}
+	ok(c, "service updated", item, nil)
+}
+
+func (h handler) deleteService(c *gin.Context) {
+	actorID, role, okActor := actor(c)
+	if !okActor {
+		return
+	}
+	businessID, okParam := uuidParam(c, "business_id")
+	if !okParam {
+		return
+	}
+	serviceID, okParam := uuidParam(c, "service_id")
+	if !okParam {
+		return
+	}
+	if err := h.services.Business.DeleteService(c.Request.Context(), actorID, role, businessID, serviceID); err != nil {
+		fail(c, err)
+		return
+	}
+	noContent(c, "service deleted")
 }
 
 func (h handler) listServices(c *gin.Context) {
@@ -371,6 +501,65 @@ type createBookingRequest struct {
 	Notes      string     `json:"notes" binding:"max=1000"`
 }
 
+type createGuestBookingRequest struct {
+	BusinessID    uuid.UUID  `json:"business_id" binding:"required"`
+	ServiceID     uuid.UUID  `json:"service_id" binding:"required"`
+	StaffID       *uuid.UUID `json:"staff_id"`
+	StartTime     time.Time  `json:"start_time" binding:"required"`
+	CustomerName  string     `json:"customer_name" binding:"required,max=120"`
+	CustomerPhone string     `json:"customer_phone" binding:"required,max=40"`
+	Notes         string     `json:"notes" binding:"max=1000"`
+}
+
+func (h handler) createGuestBooking(c *gin.Context) {
+	var req createGuestBookingRequest
+	if !bind(c, &req) {
+		return
+	}
+	bk, err := h.services.Booking.CreateGuestBooking(c.Request.Context(), application.CreateBookingInput{
+		BusinessID: req.BusinessID, ServiceID: req.ServiceID, StaffID: req.StaffID, StartTime: req.StartTime,
+		CustomerName: req.CustomerName, CustomerPhone: req.CustomerPhone, Notes: req.Notes,
+	})
+	if err != nil {
+		fail(c, err)
+		return
+	}
+	created(c, "booking created", gin.H{"booking_id": bk.ID, "status": bk.Status, "tracking_token": bk.TrackingToken})
+}
+
+func (h handler) getGuestBooking(c *gin.Context) {
+	bookingID, okParam := uuidParam(c, "booking_id")
+	if !okParam {
+		return
+	}
+	bk, err := h.services.Booking.GetGuestBooking(c.Request.Context(), bookingID, trackingToken(c))
+	if err != nil {
+		fail(c, err)
+		return
+	}
+	ok(c, "booking", bk, nil)
+}
+
+func (h handler) cancelGuestBooking(c *gin.Context) {
+	bookingID, okParam := uuidParam(c, "booking_id")
+	if !okParam {
+		return
+	}
+	bk, err := h.services.Booking.CancelGuestBooking(c.Request.Context(), bookingID, trackingToken(c))
+	if err != nil {
+		fail(c, err)
+		return
+	}
+	ok(c, "booking cancelled", bk, nil)
+}
+
+func trackingToken(c *gin.Context) string {
+	if token := strings.TrimSpace(c.Query("token")); token != "" {
+		return token
+	}
+	return strings.TrimSpace(c.GetHeader("X-Tracking-Token"))
+}
+
 func (h handler) createBooking(c *gin.Context) {
 	customerID, _, okActor := actor(c)
 	if !okActor {
@@ -445,6 +634,35 @@ func (h handler) listBusinessBookings(c *gin.Context) {
 		return
 	}
 	ok(c, "business bookings", gin.H{"items": items}, p.Meta(total))
+}
+
+type updateBookingStatusRequest struct {
+	Status booking.Status `json:"status" binding:"required"`
+}
+
+func (h handler) updateBusinessBookingStatus(c *gin.Context) {
+	actorID, role, okActor := actor(c)
+	if !okActor {
+		return
+	}
+	businessID, okParam := uuidParam(c, "business_id")
+	if !okParam {
+		return
+	}
+	bookingID, okParam := uuidParam(c, "booking_id")
+	if !okParam {
+		return
+	}
+	var req updateBookingStatusRequest
+	if !bind(c, &req) {
+		return
+	}
+	bk, err := h.services.Booking.UpdateBusinessBookingStatus(c.Request.Context(), actorID, role, businessID, bookingID, req.Status)
+	if err != nil {
+		fail(c, err)
+		return
+	}
+	ok(c, "booking status updated", bk, nil)
 }
 
 func (h handler) listStaffBookings(c *gin.Context) {
@@ -702,6 +920,88 @@ func (h handler) adminSetReviewStatus(c *gin.Context) {
 		return
 	}
 	noContent(c, "review status updated")
+}
+
+func (h handler) listNotifications(c *gin.Context) {
+	userID, _, okActor := actor(c)
+	if !okActor {
+		return
+	}
+	items, err := h.services.Notification.List(c.Request.Context(), userID)
+	if err != nil {
+		fail(c, err)
+		return
+	}
+	ok(c, "notifications", gin.H{"items": items}, nil)
+}
+
+func (h handler) markNotificationRead(c *gin.Context) {
+	userID, _, okActor := actor(c)
+	if !okActor {
+		return
+	}
+	notificationID, okParam := uuidParam(c, "notification_id")
+	if !okParam {
+		return
+	}
+	if err := h.services.Notification.MarkRead(c.Request.Context(), userID, notificationID); err != nil {
+		fail(c, err)
+		return
+	}
+	noContent(c, "notification marked as read")
+}
+
+const maxImageBytes = 5 << 20
+
+func (h handler) uploadImage(c *gin.Context) {
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxImageBytes+1024)
+	file, err := c.FormFile("image")
+	if err != nil {
+		fail(c, apperror.New(apperror.Invalid, "image multipart field is required (maximum 5MB)"))
+		return
+	}
+	if file.Size <= 0 || file.Size > maxImageBytes {
+		fail(c, apperror.New(apperror.Invalid, "image must be between 1 byte and 5MB"))
+		return
+	}
+	source, err := file.Open()
+	if err != nil {
+		fail(c, apperror.New(apperror.Invalid, "could not read uploaded image"))
+		return
+	}
+	header := make([]byte, 512)
+	read, _ := source.Read(header)
+	_ = source.Close()
+	if read == 0 {
+		fail(c, apperror.New(apperror.Invalid, "uploaded image is empty"))
+		return
+	}
+	contentType := strings.ToLower(http.DetectContentType(header[:read]))
+	extensions := map[string]string{"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp"}
+	ext, allowed := extensions[contentType]
+	if !allowed {
+		fail(c, apperror.New(apperror.Invalid, "image type must be JPEG, PNG, or WebP"))
+		return
+	}
+	if err := os.MkdirAll(h.cfg.UploadDir, 0o755); err != nil {
+		fail(c, apperror.Wrap(apperror.Internal, "could not prepare upload storage", err))
+		return
+	}
+	name := uuid.NewString() + ext
+	destination := filepath.Join(h.cfg.UploadDir, name)
+	if err := c.SaveUploadedFile(file, destination); err != nil {
+		fail(c, apperror.Wrap(apperror.Internal, "could not save image", err))
+		return
+	}
+	baseURL := h.cfg.PublicBaseURL
+	if baseURL == "" {
+		scheme := strings.TrimSpace(c.GetHeader("X-Forwarded-Proto"))
+		if scheme == "" {
+			scheme = "http"
+		}
+		baseURL = scheme + "://" + c.Request.Host
+	}
+	created(c, "image uploaded", gin.H{"url": baseURL + "/uploads/" + name, "content_type": contentType, "size": file.Size})
 }
 
 func bind(c *gin.Context, dst any) bool {
