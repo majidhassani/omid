@@ -83,6 +83,24 @@ func decodeWorkingHours(raw []byte) []common.WorkingPeriod {
 	return hours
 }
 
+func encodeOnlineBookingHours(hours common.OnlineBookingHours) ([]byte, error) {
+	return json.Marshal(hours)
+}
+
+func decodeOnlineBookingHours(raw []byte) common.OnlineBookingHours {
+	var hours common.OnlineBookingHours
+	_ = json.Unmarshal(raw, &hours)
+	return hours
+}
+
+func decodeAvailabilityOverrides(raw []byte) []common.AvailabilityOverride {
+	overrides := []common.AvailabilityOverride{}
+	if len(raw) > 0 {
+		_ = json.Unmarshal(raw, &overrides)
+	}
+	return overrides
+}
+
 func nullTimePtr(value sql.NullTime) *time.Time {
 	if !value.Valid {
 		return nil
@@ -220,18 +238,33 @@ func (r *BusinessRepository) Create(ctx context.Context, b *business.Business) e
 	if err != nil {
 		return apperror.Wrap(apperror.Invalid, "invalid working hours", err)
 	}
+	onlineHours, err := encodeOnlineBookingHours(b.OnlineBookingHours)
+	if err != nil {
+		return apperror.Wrap(apperror.Invalid, "invalid online booking hours", err)
+	}
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return mapErr(err, "business not found")
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
 	query := `
 		INSERT INTO businesses (
 			id, owner_id, slug, name, description, category, address, latitude, longitude, phone,
-			cover_image_url, gallery_image_urls, working_hours, timezone, status, average_rating,
-			review_count, created_at, updated_at
+			logo_url, cover_image_url, gallery_image_urls, working_hours, timezone, online_booking_hours,
+			status, average_rating, review_count, created_at, updated_at
 		)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)`
-	_, err = r.db.Exec(ctx, query,
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)`
+	_, err = tx.Exec(ctx, query,
 		b.ID, b.OwnerID, b.Slug, b.Name, b.Description, b.Category, b.Address, b.Latitude, b.Longitude, b.Phone,
-		b.CoverImageURL, b.GalleryImageURLs, hours, b.Timezone, b.Status, b.AverageRating, b.ReviewCount, b.CreatedAt, b.UpdatedAt,
+		b.LogoURL, b.CoverImageURL, b.GalleryImageURLs, hours, b.Timezone, onlineHours, b.Status, b.AverageRating, b.ReviewCount, b.CreatedAt, b.UpdatedAt,
 	)
-	return mapErr(err, "business not found")
+	if err != nil {
+		return mapErr(err, "business not found")
+	}
+	if err := replaceAvailabilityOverrides(ctx, tx, b.ID, b.AvailabilityOverrides); err != nil {
+		return err
+	}
+	return mapErr(tx.Commit(ctx), "business not found")
 }
 
 func (r *BusinessRepository) Update(ctx context.Context, b *business.Business) error {
@@ -239,16 +272,50 @@ func (r *BusinessRepository) Update(ctx context.Context, b *business.Business) e
 	if err != nil {
 		return apperror.Wrap(apperror.Invalid, "invalid working hours", err)
 	}
+	onlineHours, err := encodeOnlineBookingHours(b.OnlineBookingHours)
+	if err != nil {
+		return apperror.Wrap(apperror.Invalid, "invalid online booking hours", err)
+	}
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return mapErr(err, "business not found")
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
 	query := `
 		UPDATE businesses SET
 			slug=$2, name=$3, description=$4, category=$5, address=$6, latitude=$7, longitude=$8, phone=$9,
-			cover_image_url=$10, gallery_image_urls=$11, working_hours=$12, timezone=$13, status=$14, updated_at=now()
+			logo_url=$10, cover_image_url=$11, gallery_image_urls=$12, working_hours=$13, timezone=$14,
+			online_booking_hours=$15, status=$16, updated_at=now()
 		WHERE id=$1 AND deleted_at IS NULL`
-	tag, err := r.db.Exec(ctx, query,
+	tag, err := tx.Exec(ctx, query,
 		b.ID, b.Slug, b.Name, b.Description, b.Category, b.Address, b.Latitude, b.Longitude, b.Phone,
-		b.CoverImageURL, b.GalleryImageURLs, hours, b.Timezone, b.Status,
+		b.LogoURL, b.CoverImageURL, b.GalleryImageURLs, hours, b.Timezone, onlineHours, b.Status,
 	)
-	return execOne(tag, err, "business not found")
+	if err := execOne(tag, err, "business not found"); err != nil {
+		return err
+	}
+	if err := replaceAvailabilityOverrides(ctx, tx, b.ID, b.AvailabilityOverrides); err != nil {
+		return err
+	}
+	return mapErr(tx.Commit(ctx), "business not found")
+}
+
+func replaceAvailabilityOverrides(ctx context.Context, tx pgx.Tx, businessID uuid.UUID, overrides []common.AvailabilityOverride) error {
+	if _, err := tx.Exec(ctx, "DELETE FROM business_availability_overrides WHERE business_id=$1", businessID); err != nil {
+		return mapErr(err, "business not found")
+	}
+	for _, override := range overrides {
+		overrideDate, err := time.Parse("2006-01-02", override.Date)
+		if err != nil {
+			return apperror.NewField("availability_overrides.date", "date must use YYYY-MM-DD")
+		}
+		_, err = tx.Exec(ctx, `INSERT INTO business_availability_overrides (business_id, date, open_time, close_time, closed)
+			VALUES ($1,$2,$3,$4,$5)`, businessID, overrideDate, override.Open, override.Close, override.Closed)
+		if err != nil {
+			return mapErr(err, "business not found")
+		}
+	}
+	return nil
 }
 
 func (r *BusinessRepository) FindBySlug(ctx context.Context, slug string) (*business.Business, error) {
@@ -411,7 +478,10 @@ func (r *BusinessRepository) UpdateRatingSummary(ctx context.Context, id uuid.UU
 func businessSelect() string {
 	return `
 		SELECT b.id, b.owner_id, b.slug, b.name, b.description, b.category, b.address, b.latitude, b.longitude,
-			b.phone, b.cover_image_url, b.gallery_image_urls, b.working_hours, b.timezone, b.status,
+			b.phone, b.logo_url, b.cover_image_url, b.gallery_image_urls, b.working_hours, b.timezone,
+			b.online_booking_hours,
+			COALESCE((SELECT jsonb_agg(jsonb_build_object('date', o.date::text, 'open', o.open_time, 'close', o.close_time, 'closed', o.closed) ORDER BY o.date)
+				FROM business_availability_overrides o WHERE o.business_id=b.id), '[]'::jsonb), b.status,
 			b.average_rating, b.review_count, b.created_at, b.updated_at, b.deleted_at
 		FROM businesses b`
 }
@@ -419,15 +489,19 @@ func businessSelect() string {
 func scanBusiness(row scanner) (*business.Business, error) {
 	var b business.Business
 	var workingHours []byte
+	var onlineBookingHours, availabilityOverrides []byte
 	var deletedAt sql.NullTime
 	if err := row.Scan(
 		&b.ID, &b.OwnerID, &b.Slug, &b.Name, &b.Description, &b.Category, &b.Address, &b.Latitude, &b.Longitude,
-		&b.Phone, &b.CoverImageURL, &b.GalleryImageURLs, &workingHours, &b.Timezone, &b.Status,
+		&b.Phone, &b.LogoURL, &b.CoverImageURL, &b.GalleryImageURLs, &workingHours, &b.Timezone,
+		&onlineBookingHours, &availabilityOverrides, &b.Status,
 		&b.AverageRating, &b.ReviewCount, &b.CreatedAt, &b.UpdatedAt, &deletedAt,
 	); err != nil {
 		return nil, mapErr(err, "business not found")
 	}
 	b.WorkingHours = decodeWorkingHours(workingHours)
+	b.OnlineBookingHours = decodeOnlineBookingHours(onlineBookingHours)
+	b.AvailabilityOverrides = decodeAvailabilityOverrides(availabilityOverrides)
 	b.DeletedAt = nullTimePtr(deletedAt)
 	if b.GalleryImageURLs == nil {
 		b.GalleryImageURLs = []string{}
@@ -919,7 +993,10 @@ func (r *FavoriteRepository) ListByUser(ctx context.Context, userID uuid.UUID, p
 	query := `
 		SELECT f.user_id, f.business_id, f.created_at,
 			b.id, b.owner_id, b.slug, b.name, b.description, b.category, b.address, b.latitude, b.longitude,
-			b.phone, b.cover_image_url, b.gallery_image_urls, b.working_hours, b.timezone, b.status,
+			b.phone, b.logo_url, b.cover_image_url, b.gallery_image_urls, b.working_hours, b.timezone,
+			b.online_booking_hours,
+			COALESCE((SELECT jsonb_agg(jsonb_build_object('date', o.date::text, 'open', o.open_time, 'close', o.close_time, 'closed', o.closed) ORDER BY o.date)
+				FROM business_availability_overrides o WHERE o.business_id=b.id), '[]'::jsonb), b.status,
 			b.average_rating, b.review_count, b.created_at, b.updated_at, b.deleted_at
 		FROM favorites f
 		JOIN businesses b ON b.id = f.business_id AND b.deleted_at IS NULL
@@ -935,16 +1012,20 @@ func (r *FavoriteRepository) ListByUser(ctx context.Context, userID uuid.UUID, p
 		var fav favorite.Favorite
 		var b business.Business
 		var workingHours []byte
+		var onlineBookingHours, availabilityOverrides []byte
 		var deletedAt sql.NullTime
 		if err := rows.Scan(
 			&fav.UserID, &fav.BusinessID, &fav.CreatedAt,
 			&b.ID, &b.OwnerID, &b.Slug, &b.Name, &b.Description, &b.Category, &b.Address, &b.Latitude, &b.Longitude,
-			&b.Phone, &b.CoverImageURL, &b.GalleryImageURLs, &workingHours, &b.Timezone, &b.Status,
+			&b.Phone, &b.LogoURL, &b.CoverImageURL, &b.GalleryImageURLs, &workingHours, &b.Timezone,
+			&onlineBookingHours, &availabilityOverrides, &b.Status,
 			&b.AverageRating, &b.ReviewCount, &b.CreatedAt, &b.UpdatedAt, &deletedAt,
 		); err != nil {
 			return nil, 0, mapErr(err, "favorites not found")
 		}
 		b.WorkingHours = decodeWorkingHours(workingHours)
+		b.OnlineBookingHours = decodeOnlineBookingHours(onlineBookingHours)
+		b.AvailabilityOverrides = decodeAvailabilityOverrides(availabilityOverrides)
 		b.DeletedAt = nullTimePtr(deletedAt)
 		if b.GalleryImageURLs == nil {
 			b.GalleryImageURLs = []string{}

@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: Omid Local Service Booking API
-  version: 2.0.0
+  version: 2.1.0
   description: REST API for Hora. OTP and SMS delivery are mocked; the current OTP is always 12345.
 servers:
   - url: http://localhost:8080
@@ -120,7 +120,7 @@ paths:
       tags: [Businesses]
       summary: List businesses owned by the authenticated user
       responses:
-        "200": { description: Owner businesses including pending businesses }
+        "200": { description: Owner businesses including logo, timezone, working hours, date overrides, and online booking hours }
   /api/v1/public/businesses/{slug}:
     get:
       tags: [Businesses]
@@ -132,7 +132,7 @@ paths:
           required: true
           schema: { type: string, pattern: "^[a-z0-9]+(?:-[a-z0-9]+)*$" }
       responses:
-        "200": { description: Business, active services, active staff, timezone, and working hours }
+        "200": { description: Business, active services, active staff, logo, timezone, working hours, date overrides, and online booking hours }
         "404": { description: Slug not found or business is not active }
   /api/v1/businesses:
     get:
@@ -196,6 +196,7 @@ paths:
             schema:
               $ref: "#/components/schemas/CreateBusinessRequest"
             example:
+              slug: omid-barber-studio
               name: Omid Barber Studio
               description: Neighborhood grooming studio.
               category: barber
@@ -203,9 +204,17 @@ paths:
               latitude: 35.7219
               longitude: 51.3347
               phone: "+982100000000"
+              logo_url: https://example.com/logo.png
               cover_image_url: https://example.com/cover.jpg
               gallery_image_urls:
                 - https://example.com/inside.jpg
+              timezone: Asia/Tehran
+              working_hours:
+                - { weekday: 6, open: "09:00", close: "20:00", closed: false }
+              availability_overrides:
+                - { date: "2026-08-08", open: "12:00", close: "19:00", closed: false }
+                - { date: "2026-08-09", open: "", close: "", closed: true }
+              online_booking_hours: { enabled: true, open: "07:00", close: "23:00" }
       responses:
         "201":
           description: Business created
@@ -213,6 +222,7 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/BusinessEnvelope"
+        "422": { description: Invalid schedule; errors include the exact field path }
   /api/v1/businesses/{business_id}:
     parameters:
       - $ref: "#/components/parameters/BusinessID"
@@ -237,7 +247,7 @@ paths:
     patch:
       tags: [Businesses]
       summary: Update a business profile
-      description: Requires owner of the business or ADMIN. Only ADMIN can change status.
+      description: Requires owner of the business or ADMIN. Only ADMIN can change status. When availability_overrides is present, the complete array is replaced atomically.
       requestBody:
         required: true
         content:
@@ -245,8 +255,10 @@ paths:
             schema:
               $ref: "#/components/schemas/UpdateBusinessRequest"
             example:
-              description: Updated profile text
-              status: ACTIVE
+              logo_url: https://example.com/new-logo.png
+              availability_overrides:
+                - { date: "2026-08-08", open: "12:00", close: "19:00", closed: false }
+              online_booking_hours: { enabled: true, open: "23:00", close: "07:00" }
       responses:
         "200":
           description: Business updated
@@ -254,6 +266,7 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/BusinessEnvelope"
+        "422": { description: Invalid schedule; errors include the exact field path }
   /api/v1/businesses/{business_id}/services:
     parameters:
       - $ref: "#/components/parameters/BusinessID"
@@ -351,6 +364,7 @@ paths:
       tags: [Bookings]
       security: []
       summary: View available booking slots
+      description: The requested date is interpreted in the business timezone. A matching date override is authoritative; otherwise the recurring weekday schedule is used.
       parameters:
         - name: service_id
           in: query
@@ -380,7 +394,7 @@ paths:
       tags: [Bookings]
       security: []
       summary: Create a guest booking without an account
-      description: Phone is normalized to +98. When staff_id is omitted, an available eligible staff member is selected automatically.
+      description: Phone is normalized to +98. When staff_id is omitted, an available eligible staff member is selected automatically. The server checks the request time against online_booking_hours in the business timezone; these hours do not constrain the appointment start time. When enabled is false, request-time restriction is disabled.
       requestBody:
         required: true
         content:
@@ -396,7 +410,17 @@ paths:
               notes: ""
       responses:
         "201": { description: Booking ID, PENDING status, and tracking token }
-        "409": { description: Staff conflict or no staff is available }
+        "409":
+          description: Staff conflict, no staff availability, or online booking is currently closed
+          content:
+            application/json:
+              example:
+                success: false
+                message: online booking is currently closed
+                errors:
+                  - code: ONLINE_BOOKING_CLOSED
+                    message: online booking is currently closed
+                    reopens_at: "2026-08-09T07:00:00+03:30"
         "429": { description: Guest booking rate limit reached }
   /api/v1/public/bookings/{booking_id}:
     get:
@@ -779,11 +803,30 @@ components:
             role: CUSTOMER
     WorkingPeriod:
       type: object
+      required: [weekday, closed]
+      description: Recurring local-time schedule. Open days require open < close in HH:mm format.
       properties:
         weekday: { type: integer, minimum: 0, maximum: 6 }
         open: { type: string, example: "09:00" }
         close: { type: string, example: "17:00" }
         closed: { type: boolean }
+    AvailabilityOverride:
+      type: object
+      required: [date, closed]
+      description: Authoritative schedule for one local calendar date. Open days require open < close; duplicate dates are rejected.
+      properties:
+        date: { type: string, format: date, example: "2026-08-08" }
+        open: { type: string, pattern: "^(?:[01][0-9]|2[0-3]):[0-5][0-9]$", example: "12:00" }
+        close: { type: string, pattern: "^(?:[01][0-9]|2[0-3]):[0-5][0-9]$", example: "19:00" }
+        closed: { type: boolean }
+    OnlineBookingHours:
+      type: object
+      required: [enabled]
+      description: Limits only when a new public booking request may be submitted. With enabled=false there is no request-time restriction. With enabled=true, open > close means the window crosses midnight; open == close is rejected with HTTP 422.
+      properties:
+        enabled: { type: boolean }
+        open: { type: string, pattern: "^(?:[01][0-9]|2[0-3]):[0-5][0-9]$", example: "07:00" }
+        close: { type: string, pattern: "^(?:[01][0-9]|2[0-3]):[0-5][0-9]$", example: "23:00" }
     CreateBusinessRequest:
       type: object
       required: [slug, name, category, latitude, longitude]
@@ -797,6 +840,7 @@ components:
         latitude: { type: number, format: double }
         longitude: { type: number, format: double }
         phone: { type: string }
+        logo_url: { type: string, format: uri }
         cover_image_url: { type: string }
         gallery_image_urls:
           type: array
@@ -806,6 +850,10 @@ components:
           items:
             $ref: "#/components/schemas/WorkingPeriod"
         timezone: { type: string, example: Asia/Tehran, default: Asia/Tehran }
+        availability_overrides:
+          type: array
+          items: { $ref: "#/components/schemas/AvailabilityOverride" }
+        online_booking_hours: { $ref: "#/components/schemas/OnlineBookingHours" }
     UpdateBusinessRequest:
       type: object
       properties:
@@ -817,10 +865,16 @@ components:
         latitude: { type: number, format: double }
         longitude: { type: number, format: double }
         phone: { type: string }
+        logo_url: { type: string, format: uri }
         cover_image_url: { type: string }
         gallery_image_urls: { type: array, items: { type: string } }
         working_hours: { type: array, items: { $ref: "#/components/schemas/WorkingPeriod" } }
         timezone: { type: string, example: Asia/Tehran }
+        availability_overrides:
+          type: array
+          description: Complete replacement when present; an empty array removes all overrides.
+          items: { $ref: "#/components/schemas/AvailabilityOverride" }
+        online_booking_hours: { $ref: "#/components/schemas/OnlineBookingHours" }
         status: { type: string, enum: [PENDING, ACTIVE, INACTIVE] }
     BusinessEnvelope:
       allOf:

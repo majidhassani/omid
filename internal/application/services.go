@@ -269,36 +269,42 @@ type BusinessService struct {
 }
 
 type CreateBusinessInput struct {
-	OwnerID          *uuid.UUID
-	Slug             string
-	Name             string
-	Description      string
-	Category         string
-	Address          string
-	Latitude         float64
-	Longitude        float64
-	Phone            string
-	CoverImageURL    string
-	GalleryImageURLs []string
-	WorkingHours     []common.WorkingPeriod
-	Timezone         string
-	Status           business.Status
+	OwnerID               *uuid.UUID
+	Slug                  string
+	Name                  string
+	Description           string
+	Category              string
+	Address               string
+	Latitude              float64
+	Longitude             float64
+	Phone                 string
+	LogoURL               string
+	CoverImageURL         string
+	GalleryImageURLs      []string
+	WorkingHours          []common.WorkingPeriod
+	Timezone              string
+	AvailabilityOverrides []common.AvailabilityOverride
+	OnlineBookingHours    common.OnlineBookingHours
+	Status                business.Status
 }
 
 type UpdateBusinessInput struct {
-	Slug             *string
-	Name             *string
-	Description      *string
-	Category         *string
-	Address          *string
-	Latitude         *float64
-	Longitude        *float64
-	Phone            *string
-	CoverImageURL    *string
-	GalleryImageURLs []string
-	WorkingHours     []common.WorkingPeriod
-	Timezone         *string
-	Status           *business.Status
+	Slug                  *string
+	Name                  *string
+	Description           *string
+	Category              *string
+	Address               *string
+	Latitude              *float64
+	Longitude             *float64
+	Phone                 *string
+	LogoURL               *string
+	CoverImageURL         *string
+	GalleryImageURLs      []string
+	WorkingHours          []common.WorkingPeriod
+	Timezone              *string
+	AvailabilityOverrides []common.AvailabilityOverride
+	OnlineBookingHours    *common.OnlineBookingHours
+	Status                *business.Status
 }
 
 type CreateServiceInput struct {
@@ -356,9 +362,10 @@ func (s *BusinessService) CreateBusiness(ctx context.Context, actorID uuid.UUID,
 		b.Timezone = strings.TrimSpace(input.Timezone)
 	}
 	if _, err := time.LoadLocation(b.Timezone); err != nil {
-		return nil, apperror.New(apperror.Invalid, "invalid IANA timezone")
+		return nil, apperror.NewField("timezone", "timezone must be a valid IANA timezone")
 	}
 	b.CoverImageURL = strings.TrimSpace(input.CoverImageURL)
+	b.LogoURL = strings.TrimSpace(input.LogoURL)
 	if input.GalleryImageURLs != nil {
 		b.GalleryImageURLs = input.GalleryImageURLs
 	}
@@ -368,6 +375,14 @@ func (s *BusinessService) CreateBusiness(ctx context.Context, actorID uuid.UUID,
 		}
 		b.WorkingHours = input.WorkingHours
 	}
+	if err := common.ValidateAvailabilityOverrides(input.AvailabilityOverrides); err != nil {
+		return nil, err
+	}
+	if err := common.ValidateOnlineBookingHours(input.OnlineBookingHours); err != nil {
+		return nil, err
+	}
+	b.AvailabilityOverrides = input.AvailabilityOverrides
+	b.OnlineBookingHours = input.OnlineBookingHours
 	if actorRole == user.RoleAdmin && input.Status.Valid() {
 		b.Status = input.Status
 	}
@@ -421,6 +436,9 @@ func (s *BusinessService) UpdateBusiness(ctx context.Context, actorID uuid.UUID,
 	if input.CoverImageURL != nil {
 		b.CoverImageURL = strings.TrimSpace(*input.CoverImageURL)
 	}
+	if input.LogoURL != nil {
+		b.LogoURL = strings.TrimSpace(*input.LogoURL)
+	}
 	if input.GalleryImageURLs != nil {
 		b.GalleryImageURLs = input.GalleryImageURLs
 	}
@@ -433,9 +451,21 @@ func (s *BusinessService) UpdateBusiness(ctx context.Context, actorID uuid.UUID,
 	if input.Timezone != nil {
 		zone := strings.TrimSpace(*input.Timezone)
 		if _, err := time.LoadLocation(zone); err != nil {
-			return nil, apperror.New(apperror.Invalid, "invalid IANA timezone")
+			return nil, apperror.NewField("timezone", "timezone must be a valid IANA timezone")
 		}
 		b.Timezone = zone
+	}
+	if input.AvailabilityOverrides != nil {
+		if err := common.ValidateAvailabilityOverrides(input.AvailabilityOverrides); err != nil {
+			return nil, err
+		}
+		b.AvailabilityOverrides = input.AvailabilityOverrides
+	}
+	if input.OnlineBookingHours != nil {
+		if err := common.ValidateOnlineBookingHours(*input.OnlineBookingHours); err != nil {
+			return nil, err
+		}
+		b.OnlineBookingHours = *input.OnlineBookingHours
 	}
 	if input.Status != nil {
 		if actorRole != user.RoleAdmin {
@@ -637,7 +667,12 @@ func (s *BusinessService) AvailableSlots(ctx context.Context, businessID, servic
 	if err != nil {
 		return nil, err
 	}
-	businessOpen, businessClose, businessBoundsErr := common.BoundsForDate(b.WorkingHours, date, loc)
+	if date.IsZero() {
+		date = time.Now().In(loc)
+	} else {
+		date = time.Date(date.Year(), date.Month(), date.Day(), 12, 0, 0, 0, loc)
+	}
+	businessOpen, businessClose, businessBoundsErr := common.BoundsForBusinessDate(b.WorkingHours, b.AvailabilityOverrides, date, loc)
 	if businessBoundsErr != nil {
 		return slots, nil
 	}
@@ -728,6 +763,7 @@ type BookingService struct {
 	users         user.Repository
 	notifications notification.Repository
 	sender        notification.Sender
+	now           func() time.Time
 }
 
 type BookingDependencies struct {
@@ -747,7 +783,7 @@ type CreateBookingInput struct {
 }
 
 func NewBookingService(businesses business.Repository, services service.Repository, staffRepo staff.Repository, bookings booking.Repository, dependencies ...BookingDependencies) *BookingService {
-	s := &BookingService{businesses: businesses, services: services, staff: staffRepo, bookings: bookings}
+	s := &BookingService{businesses: businesses, services: services, staff: staffRepo, bookings: bookings, now: time.Now}
 	if len(dependencies) > 0 {
 		s.users = dependencies[0].Users
 		s.notifications = dependencies[0].Notifications
@@ -784,6 +820,21 @@ func (s *BookingService) create(ctx context.Context, customerID *uuid.UUID, inpu
 	if b.Status != business.StatusActive {
 		return nil, apperror.New(apperror.Invalid, "business is not active")
 	}
+	if customerID == nil {
+		loc, locationErr := businessLocation(b.Timezone)
+		if locationErr != nil {
+			return nil, locationErr
+		}
+		reopensAt, hoursErr := common.OnlineBookingReopensAt(b.OnlineBookingHours, s.now(), loc)
+		if hoursErr != nil {
+			return nil, apperror.Wrap(apperror.Internal, "online booking hours are invalid", hoursErr)
+		}
+		if reopensAt != nil {
+			return nil, apperror.NewDetailed(apperror.Conflict, "ONLINE_BOOKING_CLOSED", "online booking is currently closed", map[string]any{
+				"reopens_at": reopensAt.Format(time.RFC3339),
+			})
+		}
+	}
 	svc, err := s.services.FindByID(ctx, input.ServiceID)
 	if err != nil {
 		return nil, err
@@ -795,7 +846,7 @@ func (s *BookingService) create(ctx context.Context, customerID *uuid.UUID, inpu
 	if err != nil {
 		return nil, err
 	}
-	businessOpen, businessClose, err := common.BoundsForDate(b.WorkingHours, input.StartTime, loc)
+	businessOpen, businessClose, err := common.BoundsForBusinessDate(b.WorkingHours, b.AvailabilityOverrides, input.StartTime, loc)
 	if err != nil {
 		return nil, err
 	}

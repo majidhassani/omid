@@ -8,6 +8,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/majid/omid-booking/internal/domain/booking"
 	"github.com/majid/omid-booking/internal/domain/business"
+	"github.com/majid/omid-booking/internal/domain/common"
 	"github.com/majid/omid-booking/internal/domain/service"
 	"github.com/majid/omid-booking/internal/domain/staff"
 	"github.com/majid/omid-booking/internal/shared/apperror"
@@ -173,6 +174,31 @@ func TestGuestBookingNormalizesPhoneAndAutoAssignsStaff(t *testing.T) {
 	}
 	if len(created.TrackingToken) < 32 {
 		t.Fatal("expected a secure tracking token")
+	}
+}
+
+func TestGuestBookingRejectsRequestOutsideOnlineBookingHours(t *testing.T) {
+	businessID := uuid.New()
+	svc := NewBookingService(
+		&fakeBusinessRepo{items: map[uuid.UUID]*business.Business{
+			businessID: {
+				ID: businessID, Status: business.StatusActive, Timezone: "Asia/Tehran",
+				OnlineBookingHours: common.OnlineBookingHours{Enabled: true, Open: "07:00", Close: "08:00"},
+			},
+		}},
+		&fakeServiceRepo{}, &fakeStaffRepo{}, &fakeBookingRepo{},
+	)
+	svc.now = func() time.Time {
+		return time.Date(2026, 8, 8, 9, 0, 0, 0, time.FixedZone("IRST", 3*60*60+30*60))
+	}
+	_, err := svc.CreateGuestBooking(context.Background(), CreateBookingInput{
+		BusinessID: businessID, CustomerName: "Guest", CustomerPhone: "09121234567",
+	})
+	if apperror.CodeOf(err) != "ONLINE_BOOKING_CLOSED" {
+		t.Fatalf("expected ONLINE_BOOKING_CLOSED, got %v", err)
+	}
+	if apperror.DetailsOf(err)["reopens_at"] != "2026-08-09T07:00:00+03:30" {
+		t.Fatalf("unexpected reopens_at: %v", apperror.DetailsOf(err)["reopens_at"])
 	}
 }
 

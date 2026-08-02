@@ -33,6 +33,8 @@ func fail(c *gin.Context, err error) {
 	switch kind {
 	case apperror.Invalid:
 		status = http.StatusBadRequest
+	case apperror.Validation:
+		status = http.StatusUnprocessableEntity
 	case apperror.Unauthenticated, apperror.Unauthorized:
 		status = http.StatusUnauthorized
 	case apperror.Forbidden:
@@ -51,9 +53,16 @@ func fail(c *gin.Context, err error) {
 		message = "unexpected error"
 		_ = c.Error(err)
 	}
+	errorItem := map[string]any{"code": apperror.CodeOf(err), "message": message}
+	if field := apperror.FieldOf(err); field != "" {
+		errorItem["field"] = field
+	}
+	for key, value := range apperror.DetailsOf(err) {
+		errorItem[key] = value
+	}
 	c.JSON(status, Envelope{
 		Success: false,
 		Message: message,
-		Errors:  []map[string]string{{"code": string(kind), "message": message}},
+		Errors:  []map[string]any{errorItem},
 	})
 }

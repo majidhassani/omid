@@ -131,20 +131,23 @@ func (h handler) me(c *gin.Context) {
 }
 
 type createBusinessRequest struct {
-	OwnerID          *uuid.UUID             `json:"owner_id"`
-	Slug             string                 `json:"slug" binding:"required"`
-	Name             string                 `json:"name" binding:"required,max=160"`
-	Description      string                 `json:"description" binding:"max=2000"`
-	Category         string                 `json:"category" binding:"required,max=80"`
-	Address          string                 `json:"address" binding:"max=300"`
-	Latitude         float64                `json:"latitude" binding:"required,gte=-90,lte=90"`
-	Longitude        float64                `json:"longitude" binding:"required,gte=-180,lte=180"`
-	Phone            string                 `json:"phone" binding:"max=40"`
-	CoverImageURL    string                 `json:"cover_image_url" binding:"omitempty,url"`
-	GalleryImageURLs []string               `json:"gallery_image_urls"`
-	WorkingHours     []common.WorkingPeriod `json:"working_hours"`
-	Timezone         string                 `json:"timezone" binding:"omitempty,max=80"`
-	Status           business.Status        `json:"status"`
+	OwnerID               *uuid.UUID                    `json:"owner_id"`
+	Slug                  string                        `json:"slug" binding:"required"`
+	Name                  string                        `json:"name" binding:"required,max=160"`
+	Description           string                        `json:"description" binding:"max=2000"`
+	Category              string                        `json:"category" binding:"required,max=80"`
+	Address               string                        `json:"address" binding:"max=300"`
+	Latitude              float64                       `json:"latitude" binding:"required,gte=-90,lte=90"`
+	Longitude             float64                       `json:"longitude" binding:"required,gte=-180,lte=180"`
+	Phone                 string                        `json:"phone" binding:"max=40"`
+	LogoURL               string                        `json:"logo_url" binding:"omitempty,url"`
+	CoverImageURL         string                        `json:"cover_image_url" binding:"omitempty,url"`
+	GalleryImageURLs      []string                      `json:"gallery_image_urls"`
+	WorkingHours          []common.WorkingPeriod        `json:"working_hours"`
+	Timezone              string                        `json:"timezone" binding:"omitempty,max=80"`
+	AvailabilityOverrides []common.AvailabilityOverride `json:"availability_overrides"`
+	OnlineBookingHours    common.OnlineBookingHours     `json:"online_booking_hours"`
+	Status                business.Status               `json:"status"`
 }
 
 func (h handler) createBusiness(c *gin.Context) {
@@ -157,20 +160,23 @@ func (h handler) createBusiness(c *gin.Context) {
 		return
 	}
 	b, err := h.services.Business.CreateBusiness(c.Request.Context(), actorID, role, application.CreateBusinessInput{
-		OwnerID:          req.OwnerID,
-		Slug:             req.Slug,
-		Name:             req.Name,
-		Description:      req.Description,
-		Category:         req.Category,
-		Address:          req.Address,
-		Latitude:         req.Latitude,
-		Longitude:        req.Longitude,
-		Phone:            req.Phone,
-		CoverImageURL:    req.CoverImageURL,
-		GalleryImageURLs: req.GalleryImageURLs,
-		WorkingHours:     req.WorkingHours,
-		Timezone:         req.Timezone,
-		Status:           req.Status,
+		OwnerID:               req.OwnerID,
+		Slug:                  req.Slug,
+		Name:                  req.Name,
+		Description:           req.Description,
+		Category:              req.Category,
+		Address:               req.Address,
+		Latitude:              req.Latitude,
+		Longitude:             req.Longitude,
+		Phone:                 req.Phone,
+		LogoURL:               req.LogoURL,
+		CoverImageURL:         req.CoverImageURL,
+		GalleryImageURLs:      req.GalleryImageURLs,
+		WorkingHours:          req.WorkingHours,
+		Timezone:              req.Timezone,
+		AvailabilityOverrides: req.AvailabilityOverrides,
+		OnlineBookingHours:    req.OnlineBookingHours,
+		Status:                req.Status,
 	})
 	if err != nil {
 		fail(c, err)
@@ -257,19 +263,22 @@ func (h handler) listMyBusinesses(c *gin.Context) {
 }
 
 type updateBusinessRequest struct {
-	Slug             *string                `json:"slug"`
-	Name             *string                `json:"name"`
-	Description      *string                `json:"description"`
-	Category         *string                `json:"category"`
-	Address          *string                `json:"address"`
-	Latitude         *float64               `json:"latitude"`
-	Longitude        *float64               `json:"longitude"`
-	Phone            *string                `json:"phone"`
-	CoverImageURL    *string                `json:"cover_image_url"`
-	GalleryImageURLs []string               `json:"gallery_image_urls"`
-	WorkingHours     []common.WorkingPeriod `json:"working_hours"`
-	Timezone         *string                `json:"timezone"`
-	Status           *business.Status       `json:"status"`
+	Slug                  *string                       `json:"slug"`
+	Name                  *string                       `json:"name"`
+	Description           *string                       `json:"description"`
+	Category              *string                       `json:"category"`
+	Address               *string                       `json:"address"`
+	Latitude              *float64                      `json:"latitude"`
+	Longitude             *float64                      `json:"longitude"`
+	Phone                 *string                       `json:"phone"`
+	LogoURL               *string                       `json:"logo_url"`
+	CoverImageURL         *string                       `json:"cover_image_url"`
+	GalleryImageURLs      []string                      `json:"gallery_image_urls"`
+	WorkingHours          []common.WorkingPeriod        `json:"working_hours"`
+	Timezone              *string                       `json:"timezone"`
+	AvailabilityOverrides []common.AvailabilityOverride `json:"availability_overrides"`
+	OnlineBookingHours    *common.OnlineBookingHours    `json:"online_booking_hours"`
+	Status                *business.Status              `json:"status"`
 }
 
 func (h handler) updateBusiness(c *gin.Context) {
@@ -286,19 +295,22 @@ func (h handler) updateBusiness(c *gin.Context) {
 		return
 	}
 	b, err := h.services.Business.UpdateBusiness(c.Request.Context(), actorID, role, businessID, application.UpdateBusinessInput{
-		Slug:             req.Slug,
-		Name:             req.Name,
-		Description:      req.Description,
-		Category:         req.Category,
-		Address:          req.Address,
-		Latitude:         req.Latitude,
-		Longitude:        req.Longitude,
-		Phone:            req.Phone,
-		CoverImageURL:    req.CoverImageURL,
-		GalleryImageURLs: req.GalleryImageURLs,
-		WorkingHours:     req.WorkingHours,
-		Timezone:         req.Timezone,
-		Status:           req.Status,
+		Slug:                  req.Slug,
+		Name:                  req.Name,
+		Description:           req.Description,
+		Category:              req.Category,
+		Address:               req.Address,
+		Latitude:              req.Latitude,
+		Longitude:             req.Longitude,
+		Phone:                 req.Phone,
+		LogoURL:               req.LogoURL,
+		CoverImageURL:         req.CoverImageURL,
+		GalleryImageURLs:      req.GalleryImageURLs,
+		WorkingHours:          req.WorkingHours,
+		Timezone:              req.Timezone,
+		AvailabilityOverrides: req.AvailabilityOverrides,
+		OnlineBookingHours:    req.OnlineBookingHours,
+		Status:                req.Status,
 	})
 	if err != nil {
 		fail(c, err)
@@ -476,7 +488,7 @@ func (h handler) availableSlots(c *gin.Context) {
 		}
 		staffID = &id
 	}
-	date := time.Now().UTC()
+	var date time.Time
 	if raw := strings.TrimSpace(c.Query("date")); raw != "" {
 		parsed, err := time.Parse("2006-01-02", raw)
 		if err != nil {

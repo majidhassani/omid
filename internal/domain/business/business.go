@@ -20,26 +20,29 @@ const (
 )
 
 type Business struct {
-	ID               uuid.UUID              `json:"id"`
-	OwnerID          uuid.UUID              `json:"owner_id"`
-	Slug             string                 `json:"slug"`
-	Name             string                 `json:"name"`
-	Description      string                 `json:"description"`
-	Category         string                 `json:"category"`
-	Address          string                 `json:"address"`
-	Latitude         float64                `json:"latitude"`
-	Longitude        float64                `json:"longitude"`
-	Phone            string                 `json:"phone"`
-	CoverImageURL    string                 `json:"cover_image_url"`
-	GalleryImageURLs []string               `json:"gallery_image_urls"`
-	WorkingHours     []common.WorkingPeriod `json:"working_hours"`
-	Timezone         string                 `json:"timezone"`
-	Status           Status                 `json:"status"`
-	AverageRating    float64                `json:"average_rating"`
-	ReviewCount      int                    `json:"review_count"`
-	CreatedAt        time.Time              `json:"created_at"`
-	UpdatedAt        time.Time              `json:"updated_at"`
-	DeletedAt        *time.Time             `json:"deleted_at,omitempty"`
+	ID                    uuid.UUID                     `json:"id"`
+	OwnerID               uuid.UUID                     `json:"owner_id"`
+	Slug                  string                        `json:"slug"`
+	Name                  string                        `json:"name"`
+	Description           string                        `json:"description"`
+	Category              string                        `json:"category"`
+	Address               string                        `json:"address"`
+	Latitude              float64                       `json:"latitude"`
+	Longitude             float64                       `json:"longitude"`
+	Phone                 string                        `json:"phone"`
+	LogoURL               string                        `json:"logo_url"`
+	CoverImageURL         string                        `json:"cover_image_url"`
+	GalleryImageURLs      []string                      `json:"gallery_image_urls"`
+	WorkingHours          []common.WorkingPeriod        `json:"working_hours"`
+	Timezone              string                        `json:"timezone"`
+	AvailabilityOverrides []common.AvailabilityOverride `json:"availability_overrides"`
+	OnlineBookingHours    common.OnlineBookingHours     `json:"online_booking_hours"`
+	Status                Status                        `json:"status"`
+	AverageRating         float64                       `json:"average_rating"`
+	ReviewCount           int                           `json:"review_count"`
+	CreatedAt             time.Time                     `json:"created_at"`
+	UpdatedAt             time.Time                     `json:"updated_at"`
+	DeletedAt             *time.Time                    `json:"deleted_at,omitempty"`
 }
 
 type SearchFilter struct {
@@ -68,21 +71,22 @@ func New(ownerID uuid.UUID, name, description, category, address string, lat, ln
 	}
 	now := time.Now().UTC()
 	return &Business{
-		ID:               uuid.New(),
-		OwnerID:          ownerID,
-		Timezone:         "Asia/Tehran",
-		Name:             name,
-		Description:      strings.TrimSpace(description),
-		Category:         category,
-		Address:          strings.TrimSpace(address),
-		Latitude:         lat,
-		Longitude:        lng,
-		Phone:            strings.TrimSpace(phone),
-		GalleryImageURLs: []string{},
-		WorkingHours:     common.DefaultWorkingHours(),
-		Status:           StatusPending,
-		CreatedAt:        now,
-		UpdatedAt:        now,
+		ID:                    uuid.New(),
+		OwnerID:               ownerID,
+		Timezone:              "Asia/Tehran",
+		Name:                  name,
+		Description:           strings.TrimSpace(description),
+		Category:              category,
+		Address:               strings.TrimSpace(address),
+		Latitude:              lat,
+		Longitude:             lng,
+		Phone:                 strings.TrimSpace(phone),
+		GalleryImageURLs:      []string{},
+		WorkingHours:          common.DefaultWorkingHours(),
+		AvailabilityOverrides: []common.AvailabilityOverride{},
+		Status:                StatusPending,
+		CreatedAt:             now,
+		UpdatedAt:             now,
 	}, nil
 }
 

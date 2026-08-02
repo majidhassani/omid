@@ -9,6 +9,7 @@ type Kind string
 
 const (
 	Invalid         Kind = "INVALID"
+	Validation      Kind = "VALIDATION_ERROR"
 	NotFound        Kind = "NOT_FOUND"
 	Conflict        Kind = "CONFLICT"
 	Unauthorized    Kind = "UNAUTHORIZED"
@@ -21,7 +22,10 @@ const (
 
 type Error struct {
 	Kind    Kind
+	Code    string
 	Message string
+	Field   string
+	Details map[string]any
 	Err     error
 }
 
@@ -38,6 +42,14 @@ func (e *Error) Unwrap() error {
 
 func New(kind Kind, message string) error {
 	return &Error{Kind: kind, Message: message}
+}
+
+func NewField(field, message string) error {
+	return &Error{Kind: Validation, Code: string(Validation), Message: message, Field: field}
+}
+
+func NewDetailed(kind Kind, code, message string, details map[string]any) error {
+	return &Error{Kind: kind, Code: code, Message: message, Details: details}
 }
 
 func Wrap(kind Kind, message string, err error) error {
@@ -58,4 +70,28 @@ func MessageOf(err error) string {
 		return appErr.Message
 	}
 	return "unexpected error"
+}
+
+func CodeOf(err error) string {
+	var appErr *Error
+	if errors.As(err, &appErr) && appErr.Code != "" {
+		return appErr.Code
+	}
+	return string(KindOf(err))
+}
+
+func FieldOf(err error) string {
+	var appErr *Error
+	if errors.As(err, &appErr) {
+		return appErr.Field
+	}
+	return ""
+}
+
+func DetailsOf(err error) map[string]any {
+	var appErr *Error
+	if errors.As(err, &appErr) {
+		return appErr.Details
+	}
+	return nil
 }
