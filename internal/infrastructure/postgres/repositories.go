@@ -32,6 +32,17 @@ type scanner interface {
 	Scan(dest ...any) error
 }
 
+// prefixedScanner lets a row that starts with extra columns reuse an existing
+// scan helper for the trailing ones.
+type prefixedScanner struct {
+	rows   scanner
+	prefix []any
+}
+
+func (s prefixedScanner) Scan(dest ...any) error {
+	return s.rows.Scan(append(append([]any{}, s.prefix...), dest...)...)
+}
+
 func mapErr(err error, notFoundMessage string) error {
 	if err == nil {
 		return nil
@@ -65,40 +76,81 @@ func execOne(tag pgconn.CommandTag, err error, notFoundMessage string) error {
 	return nil
 }
 
-func encodeWorkingHours(hours []common.WorkingPeriod) ([]byte, error) {
+func encodeWeeklyHours(hours []common.WeeklyHours) ([]byte, error) {
 	if len(hours) == 0 {
-		hours = common.DefaultWorkingHours()
+		hours = common.DefaultWeeklyHours()
 	}
 	return json.Marshal(hours)
 }
 
-func decodeWorkingHours(raw []byte) []common.WorkingPeriod {
+// decodeWeeklyHours reads the stored schedule. It also understands the legacy
+// single-interval shape so a row written before migration 000005 (or by an
+// older deployment during a rollout) still resolves correctly.
+func decodeWeeklyHours(raw []byte) []common.WeeklyHours {
 	if len(raw) == 0 {
-		return common.DefaultWorkingHours()
+		return common.DefaultWeeklyHours()
 	}
-	var hours []common.WorkingPeriod
-	if err := json.Unmarshal(raw, &hours); err != nil || len(hours) == 0 {
-		return common.DefaultWorkingHours()
+	var hours []common.WeeklyHours
+	if err := json.Unmarshal(raw, &hours); err == nil && len(hours) > 0 && hasPeriods(hours) {
+		return hours
 	}
-	return hours
+	var legacy []common.WorkingPeriod
+	if err := json.Unmarshal(raw, &legacy); err == nil && len(legacy) > 0 {
+		return common.WeeklyFromLegacy(legacy)
+	}
+	if len(hours) > 0 {
+		return hours
+	}
+	return common.DefaultWeeklyHours()
 }
 
-func encodeOnlineBookingHours(hours common.OnlineBookingHours) ([]byte, error) {
-	return json.Marshal(hours)
-}
-
-func decodeOnlineBookingHours(raw []byte) common.OnlineBookingHours {
-	var hours common.OnlineBookingHours
-	_ = json.Unmarshal(raw, &hours)
-	return hours
-}
-
-func decodeAvailabilityOverrides(raw []byte) []common.AvailabilityOverride {
-	overrides := []common.AvailabilityOverride{}
-	if len(raw) > 0 {
-		_ = json.Unmarshal(raw, &overrides)
+func hasPeriods(hours []common.WeeklyHours) bool {
+	for _, day := range hours {
+		if day.Closed || len(day.Periods) > 0 {
+			return true
+		}
 	}
-	return overrides
+	return false
+}
+
+func encodeBookingSettings(settings common.BookingSettings) ([]byte, error) {
+	return json.Marshal(settings)
+}
+
+func decodeBookingSettings(raw []byte) common.BookingSettings {
+	settings := common.DefaultBookingSettings()
+	if len(raw) == 0 {
+		return settings
+	}
+	_ = json.Unmarshal(raw, &settings)
+	if settings.BookingHorizonDays <= 0 {
+		settings.BookingHorizonDays = common.DefaultBookingSettings().BookingHorizonDays
+	}
+	return settings
+}
+
+func encodeThemeColors(colors business.ThemeColors) ([]byte, error) {
+	if colors.Primary == "" || colors.Secondary == "" || colors.Accent == "" {
+		colors = business.DefaultThemeColors()
+	}
+	return json.Marshal(colors)
+}
+
+func decodeThemeColors(raw []byte) business.ThemeColors {
+	colors := business.DefaultThemeColors()
+	if len(raw) == 0 {
+		return colors
+	}
+	_ = json.Unmarshal(raw, &colors)
+	return colors
+}
+
+func nullIntPtr(value sql.NullInt32) *int {
+	if !value.Valid {
+		return nil
+	}
+	converted := int(value.Int32)
+	return &converted
 }
 
 func nullTimePtr(value sql.NullTime) *time.Time {
@@ -234,92 +286,97 @@ func NewBusinessRepository(db *pgxpool.Pool) *BusinessRepository {
 }
 
 func (r *BusinessRepository) Create(ctx context.Context, b *business.Business) error {
-	hours, err := encodeWorkingHours(b.WorkingHours)
+	hours, settings, colors, err := encodeBusinessDocuments(b)
 	if err != nil {
-		return apperror.Wrap(apperror.Invalid, "invalid working hours", err)
+		return err
 	}
-	onlineHours, err := encodeOnlineBookingHours(b.OnlineBookingHours)
-	if err != nil {
-		return apperror.Wrap(apperror.Invalid, "invalid online booking hours", err)
-	}
-	tx, err := r.db.Begin(ctx)
-	if err != nil {
-		return mapErr(err, "business not found")
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
 	query := `
 		INSERT INTO businesses (
 			id, owner_id, slug, name, description, category, address, latitude, longitude, phone,
-			logo_url, cover_image_url, gallery_image_urls, working_hours, timezone, online_booking_hours,
-			status, average_rating, review_count, created_at, updated_at
+			logo_file_id, theme_colors, cover_image_url, gallery_image_urls, weekly_hours, timezone,
+			booking_settings, published, published_at, status, average_rating, review_count, created_at, updated_at
 		)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)`
-	_, err = tx.Exec(ctx, query,
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24)`
+	_, err = r.db.Exec(ctx, query,
 		b.ID, b.OwnerID, b.Slug, b.Name, b.Description, b.Category, b.Address, b.Latitude, b.Longitude, b.Phone,
-		b.LogoURL, b.CoverImageURL, b.GalleryImageURLs, hours, b.Timezone, onlineHours, b.Status, b.AverageRating, b.ReviewCount, b.CreatedAt, b.UpdatedAt,
+		ptrUUIDValue(b.LogoFileID), colors, b.CoverImageURL, b.GalleryImageURLs, hours, b.Timezone,
+		settings, b.Published, b.PublishedAt, b.Status, b.AverageRating, b.ReviewCount, b.CreatedAt, b.UpdatedAt,
 	)
-	if err != nil {
-		return mapErr(err, "business not found")
-	}
-	if err := replaceAvailabilityOverrides(ctx, tx, b.ID, b.AvailabilityOverrides); err != nil {
-		return err
-	}
-	return mapErr(tx.Commit(ctx), "business not found")
+	return mapBusinessErr(err)
 }
 
 func (r *BusinessRepository) Update(ctx context.Context, b *business.Business) error {
-	hours, err := encodeWorkingHours(b.WorkingHours)
+	hours, settings, colors, err := encodeBusinessDocuments(b)
 	if err != nil {
-		return apperror.Wrap(apperror.Invalid, "invalid working hours", err)
+		return err
 	}
-	onlineHours, err := encodeOnlineBookingHours(b.OnlineBookingHours)
-	if err != nil {
-		return apperror.Wrap(apperror.Invalid, "invalid online booking hours", err)
-	}
-	tx, err := r.db.Begin(ctx)
-	if err != nil {
-		return mapErr(err, "business not found")
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
 	query := `
 		UPDATE businesses SET
 			slug=$2, name=$3, description=$4, category=$5, address=$6, latitude=$7, longitude=$8, phone=$9,
-			logo_url=$10, cover_image_url=$11, gallery_image_urls=$12, working_hours=$13, timezone=$14,
-			online_booking_hours=$15, status=$16, updated_at=now()
+			logo_file_id=$10, theme_colors=$11, cover_image_url=$12, gallery_image_urls=$13, weekly_hours=$14,
+			timezone=$15, booking_settings=$16, published=$17, published_at=$18, status=$19, updated_at=now()
 		WHERE id=$1 AND deleted_at IS NULL`
-	tag, err := tx.Exec(ctx, query,
+	tag, err := r.db.Exec(ctx, query,
 		b.ID, b.Slug, b.Name, b.Description, b.Category, b.Address, b.Latitude, b.Longitude, b.Phone,
-		b.LogoURL, b.CoverImageURL, b.GalleryImageURLs, hours, b.Timezone, onlineHours, b.Status,
+		ptrUUIDValue(b.LogoFileID), colors, b.CoverImageURL, b.GalleryImageURLs, hours, b.Timezone,
+		settings, b.Published, b.PublishedAt, b.Status,
 	)
-	if err := execOne(tag, err, "business not found"); err != nil {
-		return err
+	if err != nil {
+		return mapBusinessErr(err)
 	}
-	if err := replaceAvailabilityOverrides(ctx, tx, b.ID, b.AvailabilityOverrides); err != nil {
-		return err
-	}
-	return mapErr(tx.Commit(ctx), "business not found")
+	return execOne(tag, nil, "business not found")
 }
 
-func replaceAvailabilityOverrides(ctx context.Context, tx pgx.Tx, businessID uuid.UUID, overrides []common.AvailabilityOverride) error {
-	if _, err := tx.Exec(ctx, "DELETE FROM business_availability_overrides WHERE business_id=$1", businessID); err != nil {
-		return mapErr(err, "business not found")
+func encodeBusinessDocuments(b *business.Business) (hours, settings, colors []byte, err error) {
+	if hours, err = encodeWeeklyHours(b.WeeklyHours); err != nil {
+		return nil, nil, nil, apperror.Wrap(apperror.Invalid, "invalid weekly hours", err)
 	}
-	for _, override := range overrides {
-		overrideDate, err := time.Parse("2006-01-02", override.Date)
-		if err != nil {
-			return apperror.NewField("availability_overrides.date", "date must use YYYY-MM-DD")
-		}
-		_, err = tx.Exec(ctx, `INSERT INTO business_availability_overrides (business_id, date, open_time, close_time, closed)
-			VALUES ($1,$2,$3,$4,$5)`, businessID, overrideDate, override.Open, override.Close, override.Closed)
-		if err != nil {
-			return mapErr(err, "business not found")
-		}
+	if settings, err = encodeBookingSettings(b.BookingSettings); err != nil {
+		return nil, nil, nil, apperror.Wrap(apperror.Invalid, "invalid booking settings", err)
 	}
-	return nil
+	if colors, err = encodeThemeColors(b.ThemeColors); err != nil {
+		return nil, nil, nil, apperror.Wrap(apperror.Invalid, "invalid theme colors", err)
+	}
+	return hours, settings, colors, nil
+}
+
+// mapBusinessErr turns the slug uniqueness violation into the stable code the
+// frontend branches on, and leaves every other failure to the shared mapper.
+func mapBusinessErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "23505" && strings.Contains(pgErr.ConstraintName, "slug") {
+		return apperror.NewDetailed(apperror.Conflict, "SLUG_TAKEN", "slug is already taken", nil)
+	}
+	return mapErr(err, "business not found")
 }
 
 func (r *BusinessRepository) FindBySlug(ctx context.Context, slug string) (*business.Business, error) {
-	return scanBusiness(r.db.QueryRow(ctx, businessSelect()+" WHERE lower(b.slug)=lower($1) AND b.status='ACTIVE' AND b.deleted_at IS NULL", slug))
+	return scanBusiness(r.db.QueryRow(ctx, businessSelect()+" WHERE lower(b.slug)=lower($1) AND b.deleted_at IS NULL", slug))
+}
+
+func (r *BusinessRepository) SlugExists(ctx context.Context, slug string, excludeID *uuid.UUID) (bool, error) {
+	query := "SELECT EXISTS (SELECT 1 FROM businesses WHERE lower(slug)=lower($1) AND deleted_at IS NULL"
+	args := []any{slug}
+	if excludeID != nil {
+		args = append(args, *excludeID)
+		query += " AND id <> $2"
+	}
+	query += ")"
+	var exists bool
+	if err := r.db.QueryRow(ctx, query, args...).Scan(&exists); err != nil {
+		return false, mapErr(err, "business not found")
+	}
+	return exists, nil
+}
+
+func (r *BusinessRepository) SetPublished(ctx context.Context, id uuid.UUID, published bool) error {
+	tag, err := r.db.Exec(ctx, `UPDATE businesses
+		SET published=$2, published_at=CASE WHEN $2 THEN COALESCE(published_at, now()) ELSE NULL END, updated_at=now()
+		WHERE id=$1 AND deleted_at IS NULL`, id, published)
+	return execOne(tag, err, "business not found")
 }
 
 func (r *BusinessRepository) ListByOwner(ctx context.Context, ownerID uuid.UUID) ([]business.Business, error) {
@@ -369,13 +426,35 @@ func (r *BusinessRepository) Search(ctx context.Context, filter business.SearchF
 			)`, len(args)))
 	}
 	if filter.OpenNow != nil && *filter.OpenNow {
+		// A day can hold several periods, so any period covering the current
+		// local time makes the business open, and a date override for today
+		// takes precedence over the weekly schedule.
 		conditions = append(conditions, `
-			EXISTS (
-				SELECT 1 FROM jsonb_to_recordset(b.working_hours) AS wh(weekday int, open text, close text, closed bool)
-				WHERE wh.weekday = EXTRACT(DOW FROM now() AT TIME ZONE b.timezone)::int
-				AND COALESCE(wh.closed, false) = false
-				AND (now() AT TIME ZONE b.timezone)::time >= wh.open::time
-				AND (now() AT TIME ZONE b.timezone)::time < wh.close::time
+			(
+				CASE WHEN EXISTS (
+					SELECT 1 FROM business_date_overrides o
+					WHERE o.business_id = b.id AND o.date = (now() AT TIME ZONE b.timezone)::date
+				) THEN EXISTS (
+					SELECT 1 FROM business_date_overrides o
+					CROSS JOIN LATERAL jsonb_to_recordset(o.periods) AS p(open text, close text)
+					WHERE o.business_id = b.id
+					AND o.date = (now() AT TIME ZONE b.timezone)::date
+					AND o.closed = false
+					AND o.mode = 'PERIODS'
+					AND (now() AT TIME ZONE b.timezone)::time >= p.open::time
+					AND (now() AT TIME ZONE b.timezone)::time < p.close::time
+				) ELSE EXISTS (
+					SELECT 1 FROM jsonb_to_recordset(b.weekly_hours) AS wh(weekday int, closed bool, periods jsonb)
+					CROSS JOIN LATERAL jsonb_to_recordset(wh.periods) AS p(open text, close text)
+					WHERE wh.weekday = EXTRACT(DOW FROM now() AT TIME ZONE b.timezone)::int
+					AND COALESCE(wh.closed, false) = false
+					AND (now() AT TIME ZONE b.timezone)::time >= p.open::time
+					AND (now() AT TIME ZONE b.timezone)::time < p.close::time
+				) END
+				AND NOT EXISTS (
+					SELECT 1 FROM business_blocked_times bt
+					WHERE bt.business_id = b.id AND bt.start_time <= now() AND bt.end_time > now()
+				)
 			)`)
 	}
 	if filter.Latitude != nil && filter.Longitude != nil && filter.RadiusKM != nil {
@@ -475,33 +554,53 @@ func (r *BusinessRepository) UpdateRatingSummary(ctx context.Context, id uuid.UU
 	return execOne(tag, err, "business not found")
 }
 
+// businessColumns is shared by every query that returns a full business so the
+// logo and theme colours have an identical shape on all endpoints.
+const businessColumns = `
+	b.id, b.owner_id, b.slug, b.name, b.description, b.category, b.address, b.latitude, b.longitude,
+	b.phone, b.logo_file_id::text, lf.url, lf.mime_type, lf.width, lf.height, b.theme_colors,
+	b.cover_image_url, b.gallery_image_urls, b.weekly_hours, b.timezone, b.booking_settings,
+	b.published, b.published_at, b.status,
+	b.average_rating, b.review_count, b.created_at, b.updated_at, b.deleted_at`
+
+const businessFrom = `
+	FROM businesses b
+	LEFT JOIN uploaded_files lf ON lf.id = b.logo_file_id`
+
 func businessSelect() string {
-	return `
-		SELECT b.id, b.owner_id, b.slug, b.name, b.description, b.category, b.address, b.latitude, b.longitude,
-			b.phone, b.logo_url, b.cover_image_url, b.gallery_image_urls, b.working_hours, b.timezone,
-			b.online_booking_hours,
-			COALESCE((SELECT jsonb_agg(jsonb_build_object('date', o.date::text, 'open', o.open_time, 'close', o.close_time, 'closed', o.closed) ORDER BY o.date)
-				FROM business_availability_overrides o WHERE o.business_id=b.id), '[]'::jsonb), b.status,
-			b.average_rating, b.review_count, b.created_at, b.updated_at, b.deleted_at
-		FROM businesses b`
+	return "SELECT " + businessColumns + businessFrom
 }
 
 func scanBusiness(row scanner) (*business.Business, error) {
 	var b business.Business
-	var workingHours []byte
-	var onlineBookingHours, availabilityOverrides []byte
-	var deletedAt sql.NullTime
+	var weeklyHours, bookingSettings, themeColors []byte
+	var logoFileID, logoURL, logoMime sql.NullString
+	var logoWidth, logoHeight sql.NullInt32
+	var publishedAt, deletedAt sql.NullTime
 	if err := row.Scan(
 		&b.ID, &b.OwnerID, &b.Slug, &b.Name, &b.Description, &b.Category, &b.Address, &b.Latitude, &b.Longitude,
-		&b.Phone, &b.LogoURL, &b.CoverImageURL, &b.GalleryImageURLs, &workingHours, &b.Timezone,
-		&onlineBookingHours, &availabilityOverrides, &b.Status,
+		&b.Phone, &logoFileID, &logoURL, &logoMime, &logoWidth, &logoHeight, &themeColors,
+		&b.CoverImageURL, &b.GalleryImageURLs, &weeklyHours, &b.Timezone, &bookingSettings,
+		&b.Published, &publishedAt, &b.Status,
 		&b.AverageRating, &b.ReviewCount, &b.CreatedAt, &b.UpdatedAt, &deletedAt,
 	); err != nil {
 		return nil, mapErr(err, "business not found")
 	}
-	b.WorkingHours = decodeWorkingHours(workingHours)
-	b.OnlineBookingHours = decodeOnlineBookingHours(onlineBookingHours)
-	b.AvailabilityOverrides = decodeAvailabilityOverrides(availabilityOverrides)
+	b.LogoFileID = nullUUIDPtr(logoFileID)
+	if b.LogoFileID != nil && logoURL.Valid {
+		b.Logo = &business.Logo{
+			FileID:   *b.LogoFileID,
+			URL:      logoURL.String,
+			MimeType: logoMime.String,
+			Width:    nullIntPtr(logoWidth),
+			Height:   nullIntPtr(logoHeight),
+		}
+	}
+	b.ThemeColors = decodeThemeColors(themeColors)
+	b.WeeklyHours = decodeWeeklyHours(weeklyHours)
+	b.BookingSettings = decodeBookingSettings(bookingSettings)
+	b.SyncLegacyWorkingHours()
+	b.PublishedAt = nullTimePtr(publishedAt)
 	b.DeletedAt = nullTimePtr(deletedAt)
 	if b.GalleryImageURLs == nil {
 		b.GalleryImageURLs = []string{}
@@ -589,7 +688,7 @@ func NewStaffRepository(db *pgxpool.Pool) *StaffRepository {
 }
 
 func (r *StaffRepository) Create(ctx context.Context, member *staff.StaffMember) error {
-	hours, err := encodeWorkingHours(member.WorkingHours)
+	hours, err := encodeWeeklyHours(member.WeeklyHours)
 	if err != nil {
 		return apperror.Wrap(apperror.Invalid, "invalid working hours", err)
 	}
@@ -613,7 +712,7 @@ func (r *StaffRepository) Create(ctx context.Context, member *staff.StaffMember)
 }
 
 func (r *StaffRepository) Update(ctx context.Context, member *staff.StaffMember) error {
-	hours, err := encodeWorkingHours(member.WorkingHours)
+	hours, err := encodeWeeklyHours(member.WeeklyHours)
 	if err != nil {
 		return apperror.Wrap(apperror.Invalid, "invalid working hours", err)
 	}
@@ -711,7 +810,7 @@ func scanStaff(row scanner) (*staff.StaffMember, error) {
 		return nil, mapErr(err, "staff member not found")
 	}
 	member.UserID = nullUUIDPtr(userID)
-	member.WorkingHours = decodeWorkingHours(workingHours)
+	member.WeeklyHours = decodeWeeklyHours(workingHours)
 	member.DeletedAt = nullTimePtr(deletedAt)
 	return &member, nil
 }
@@ -724,6 +823,10 @@ func NewBookingRepository(db *pgxpool.Pool) *BookingRepository {
 	return &BookingRepository{db: db}
 }
 
+// Create stores a booking under serializable isolation. The pre-insert check
+// gives a clear error for the common case, while the exclusion constraints
+// added in the migrations are what actually make two concurrent requests for
+// the same slot impossible.
 func (r *BookingRepository) Create(ctx context.Context, bk *booking.Booking) error {
 	tx, err := r.db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable})
 	if err != nil {
@@ -736,19 +839,81 @@ func (r *BookingRepository) Create(ctx context.Context, bk *booking.Booking) err
 			return err
 		}
 		if conflict {
-			return apperror.New(apperror.Conflict, "staff member already has a booking in this time range")
+			return errSlotUnavailable()
+		}
+	} else {
+		conflict, err := hasBusinessConflictTx(ctx, tx, bk.BusinessID, bk.StartTime, bk.EndTime, nil)
+		if err != nil {
+			return err
+		}
+		if conflict {
+			return errSlotUnavailable()
 		}
 	}
 	query := `
 		INSERT INTO bookings (id, customer_id, customer_name, customer_phone, business_id, service_id, staff_id,
-			start_time, end_time, status, notes, tracking_token, created_at, updated_at)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`
+			start_time, end_time, status, source, notes, tracking_token, idempotency_key, created_at, updated_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`
 	if _, err := tx.Exec(ctx, query, bk.ID, ptrUUIDValue(bk.CustomerID), bk.CustomerName, bk.CustomerPhone,
-		bk.BusinessID, bk.ServiceID, ptrUUIDValue(bk.StaffID), bk.StartTime, bk.EndTime, bk.Status, bk.Notes,
-		nullableText(bk.TrackingToken), bk.CreatedAt, bk.UpdatedAt); err != nil {
-		return mapErr(err, "booking not found")
+		bk.BusinessID, bk.ServiceID, ptrUUIDValue(bk.StaffID), bk.StartTime, bk.EndTime, bk.Status, bk.Source, bk.Notes,
+		nullableText(bk.TrackingToken), nullableText(bk.IdempotencyKey), bk.CreatedAt, bk.UpdatedAt); err != nil {
+		return mapBookingErr(err)
 	}
-	return mapErr(tx.Commit(ctx), "booking not found")
+	return mapBookingErr(tx.Commit(ctx))
+}
+
+func errSlotUnavailable() error {
+	return apperror.NewDetailed(apperror.Conflict, "SLOT_UNAVAILABLE", "this time slot is no longer available", nil)
+}
+
+// mapBookingErr reports the overlap and idempotency violations with the stable
+// codes the frontend branches on.
+func mapBookingErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		switch {
+		case pgErr.Code == "23P01":
+			return errSlotUnavailable()
+		case pgErr.Code == "23505" && strings.Contains(pgErr.ConstraintName, "idempotency"):
+			return apperror.NewDetailed(apperror.Conflict, "IDEMPOTENCY_KEY_IN_USE",
+				"a different booking is already using this idempotency key", nil)
+		}
+	}
+	// A serialization failure means a concurrent request won the same slot.
+	if errors.As(err, &pgErr) && pgErr.Code == "40001" {
+		return errSlotUnavailable()
+	}
+	return mapErr(err, "booking not found")
+}
+
+func (r *BookingRepository) FindByIdempotencyKey(ctx context.Context, businessID uuid.UUID, key string) (*booking.Booking, error) {
+	query := bookingSelect() + " WHERE bk.business_id=$1 AND bk.idempotency_key=$2 AND bk.deleted_at IS NULL"
+	return scanBooking(r.db.QueryRow(ctx, query, businessID, key))
+}
+
+func (r *BookingRepository) ListActiveBetween(ctx context.Context, businessID uuid.UUID, from, to time.Time) ([]booking.Booking, error) {
+	query := bookingSelect() + `
+		WHERE bk.business_id=$1 AND bk.deleted_at IS NULL
+		AND bk.status IN ('PENDING', 'CONFIRMED')
+		AND bk.start_time < $3 AND bk.end_time > $2
+		ORDER BY bk.start_time`
+	rows, err := r.db.Query(ctx, query, businessID, from, to)
+	if err != nil {
+		return nil, mapErr(err, "bookings not found")
+	}
+	defer rows.Close()
+	bookings := []booking.Booking{}
+	for rows.Next() {
+		bk, err := scanBooking(rows)
+		if err != nil {
+			return nil, err
+		}
+		bookings = append(bookings, *bk)
+	}
+	return bookings, mapErr(rows.Err(), "bookings not found")
 }
 
 func (r *BookingRepository) FindByID(ctx context.Context, id uuid.UUID) (*booking.Booking, error) {
@@ -765,20 +930,37 @@ func (r *BookingRepository) HasStaffConflict(ctx context.Context, staffID uuid.U
 	return hasStaffConflictTx(ctx, r.db, staffID, start, end, excludeBookingID)
 }
 
+func (r *BookingRepository) HasBusinessConflict(ctx context.Context, businessID uuid.UUID, start, end time.Time, excludeBookingID *uuid.UUID) (bool, error) {
+	return hasBusinessConflictTx(ctx, r.db, businessID, start, end, excludeBookingID)
+}
+
 type queryer interface {
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }
 
 func hasStaffConflictTx(ctx context.Context, q queryer, staffID uuid.UUID, start, end time.Time, excludeBookingID *uuid.UUID) (bool, error) {
-	args := []any{staffID, start, end}
-	query := `
+	return hasConflictTx(ctx, q, "staff_id", staffID, start, end, excludeBookingID)
+}
+
+// hasBusinessConflictTx guards businesses that do not assign staff to
+// bookings; without it two guests could hold the same slot.
+func hasBusinessConflictTx(ctx context.Context, q queryer, businessID uuid.UUID, start, end time.Time, excludeBookingID *uuid.UUID) (bool, error) {
+	return hasConflictTx(ctx, q, "business_id", businessID, start, end, excludeBookingID)
+}
+
+func hasConflictTx(ctx context.Context, q queryer, column string, id uuid.UUID, start, end time.Time, excludeBookingID *uuid.UUID) (bool, error) {
+	args := []any{id, start, end}
+	query := fmt.Sprintf(`
 		SELECT EXISTS (
 			SELECT 1 FROM bookings
-			WHERE staff_id=$1
+			WHERE %s=$1
 			AND deleted_at IS NULL
 			AND status IN ('PENDING', 'CONFIRMED')
 			AND start_time < $3
-			AND end_time > $2`
+			AND end_time > $2`, column)
+	if column == "business_id" {
+		query += " AND staff_id IS NULL"
+	}
 	if excludeBookingID != nil {
 		args = append(args, *excludeBookingID)
 		query += fmt.Sprintf(" AND id <> $%d", len(args))
@@ -848,8 +1030,8 @@ func (r *BookingRepository) List(ctx context.Context, filter booking.ListFilter)
 func bookingSelect() string {
 	return `
 		SELECT bk.id, bk.customer_id::text, bk.customer_name, bk.customer_phone, bk.business_id, bk.service_id,
-			bk.staff_id::text, bk.start_time, bk.end_time, bk.status, bk.notes, bk.tracking_token,
-			bk.created_at, bk.updated_at, bk.deleted_at,
+			bk.staff_id::text, bk.start_time, bk.end_time, bk.status, bk.source, bk.notes, bk.tracking_token,
+			bk.idempotency_key, bk.created_at, bk.updated_at, bk.deleted_at,
 			s.id, s.name, sm.id::text, sm.name
 		FROM bookings bk
 		JOIN services s ON s.id=bk.service_id
@@ -858,18 +1040,19 @@ func bookingSelect() string {
 
 func scanBooking(row scanner) (*booking.Booking, error) {
 	var bk booking.Booking
-	var customerID, staffID, trackingToken, staffRefID, staffName sql.NullString
+	var customerID, staffID, trackingToken, idempotencyKey, staffRefID, staffName sql.NullString
 	var deletedAt sql.NullTime
 	var serviceID uuid.UUID
 	var serviceName string
 	if err := row.Scan(&bk.ID, &customerID, &bk.CustomerName, &bk.CustomerPhone, &bk.BusinessID, &bk.ServiceID,
-		&staffID, &bk.StartTime, &bk.EndTime, &bk.Status, &bk.Notes, &trackingToken, &bk.CreatedAt, &bk.UpdatedAt,
-		&deletedAt, &serviceID, &serviceName, &staffRefID, &staffName); err != nil {
+		&staffID, &bk.StartTime, &bk.EndTime, &bk.Status, &bk.Source, &bk.Notes, &trackingToken, &idempotencyKey,
+		&bk.CreatedAt, &bk.UpdatedAt, &deletedAt, &serviceID, &serviceName, &staffRefID, &staffName); err != nil {
 		return nil, mapErr(err, "booking not found")
 	}
 	bk.StaffID = nullUUIDPtr(staffID)
 	bk.CustomerID = nullUUIDPtr(customerID)
 	bk.TrackingToken = trackingToken.String
+	bk.IdempotencyKey = idempotencyKey.String
 	bk.Service = &booking.Reference{ID: serviceID, Name: serviceName}
 	if id := nullUUIDPtr(staffRefID); id != nil {
 		bk.Staff = &booking.Reference{ID: *id, Name: staffName.String}
@@ -991,15 +1174,10 @@ func (r *FavoriteRepository) ListByUser(ctx context.Context, userID uuid.UUID, p
 		return nil, 0, mapErr(err, "favorites not found")
 	}
 	query := `
-		SELECT f.user_id, f.business_id, f.created_at,
-			b.id, b.owner_id, b.slug, b.name, b.description, b.category, b.address, b.latitude, b.longitude,
-			b.phone, b.logo_url, b.cover_image_url, b.gallery_image_urls, b.working_hours, b.timezone,
-			b.online_booking_hours,
-			COALESCE((SELECT jsonb_agg(jsonb_build_object('date', o.date::text, 'open', o.open_time, 'close', o.close_time, 'closed', o.closed) ORDER BY o.date)
-				FROM business_availability_overrides o WHERE o.business_id=b.id), '[]'::jsonb), b.status,
-			b.average_rating, b.review_count, b.created_at, b.updated_at, b.deleted_at
+		SELECT f.user_id, f.business_id, f.created_at, ` + businessColumns + `
 		FROM favorites f
 		JOIN businesses b ON b.id = f.business_id AND b.deleted_at IS NULL
+		LEFT JOIN uploaded_files lf ON lf.id = b.logo_file_id
 		WHERE f.user_id=$1
 		ORDER BY f.created_at DESC LIMIT $2 OFFSET $3`
 	rows, err := r.db.Query(ctx, query, userID, page.Limit(), page.Offset())
@@ -1010,27 +1188,11 @@ func (r *FavoriteRepository) ListByUser(ctx context.Context, userID uuid.UUID, p
 	favorites := []favorite.Favorite{}
 	for rows.Next() {
 		var fav favorite.Favorite
-		var b business.Business
-		var workingHours []byte
-		var onlineBookingHours, availabilityOverrides []byte
-		var deletedAt sql.NullTime
-		if err := rows.Scan(
-			&fav.UserID, &fav.BusinessID, &fav.CreatedAt,
-			&b.ID, &b.OwnerID, &b.Slug, &b.Name, &b.Description, &b.Category, &b.Address, &b.Latitude, &b.Longitude,
-			&b.Phone, &b.LogoURL, &b.CoverImageURL, &b.GalleryImageURLs, &workingHours, &b.Timezone,
-			&onlineBookingHours, &availabilityOverrides, &b.Status,
-			&b.AverageRating, &b.ReviewCount, &b.CreatedAt, &b.UpdatedAt, &deletedAt,
-		); err != nil {
-			return nil, 0, mapErr(err, "favorites not found")
+		b, err := scanBusiness(prefixedScanner{rows: rows, prefix: []any{&fav.UserID, &fav.BusinessID, &fav.CreatedAt}})
+		if err != nil {
+			return nil, 0, err
 		}
-		b.WorkingHours = decodeWorkingHours(workingHours)
-		b.OnlineBookingHours = decodeOnlineBookingHours(onlineBookingHours)
-		b.AvailabilityOverrides = decodeAvailabilityOverrides(availabilityOverrides)
-		b.DeletedAt = nullTimePtr(deletedAt)
-		if b.GalleryImageURLs == nil {
-			b.GalleryImageURLs = []string{}
-		}
-		fav.Business = &b
+		fav.Business = b
 		favorites = append(favorites, fav)
 	}
 	return favorites, total, mapErr(rows.Err(), "favorites not found")
@@ -1092,18 +1254,18 @@ func NewOTPRepository(db *pgxpool.Pool) *OTPRepository { return &OTPRepository{d
 
 func (r *OTPRepository) Create(ctx context.Context, item *otp.Challenge) error {
 	_, err := r.db.Exec(ctx, `INSERT INTO otp_challenges
-		(id, phone, purpose, code_hash, expires_at, attempts, verified_at, created_at)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`, item.ID, item.Phone, item.Purpose, item.CodeHash,
-		item.ExpiresAt, item.Attempts, item.VerifiedAt, item.CreatedAt)
+		(id, phone, purpose, code_hash, expires_at, attempts, verified_at, request_ip, created_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`, item.ID, item.Phone, item.Purpose, item.CodeHash,
+		item.ExpiresAt, item.Attempts, item.VerifiedAt, item.RequestIP, item.CreatedAt)
 	return mapErr(err, "OTP challenge not found")
 }
 
-func (r *OTPRepository) FindLatest(ctx context.Context, phone string) (*otp.Challenge, error) {
+func (r *OTPRepository) FindLatest(ctx context.Context, phone string, purpose otp.Purpose) (*otp.Challenge, error) {
 	var item otp.Challenge
 	var verifiedAt sql.NullTime
-	err := r.db.QueryRow(ctx, `SELECT id, phone, purpose, code_hash, expires_at, attempts, verified_at, created_at
-		FROM otp_challenges WHERE phone=$1 AND verified_at IS NULL ORDER BY created_at DESC LIMIT 1`, phone).
-		Scan(&item.ID, &item.Phone, &item.Purpose, &item.CodeHash, &item.ExpiresAt, &item.Attempts, &verifiedAt, &item.CreatedAt)
+	err := r.db.QueryRow(ctx, `SELECT id, phone, purpose, code_hash, expires_at, attempts, verified_at, request_ip, created_at
+		FROM otp_challenges WHERE phone=$1 AND purpose=$2 AND verified_at IS NULL ORDER BY created_at DESC LIMIT 1`, phone, purpose).
+		Scan(&item.ID, &item.Phone, &item.Purpose, &item.CodeHash, &item.ExpiresAt, &item.Attempts, &verifiedAt, &item.RequestIP, &item.CreatedAt)
 	if err != nil {
 		return nil, mapErr(err, "OTP challenge not found")
 	}
@@ -1111,9 +1273,18 @@ func (r *OTPRepository) FindLatest(ctx context.Context, phone string) (*otp.Chal
 	return &item, nil
 }
 
-func (r *OTPRepository) CountRecent(ctx context.Context, phone string, since time.Time) (int, error) {
+func (r *OTPRepository) CountRecentByPhone(ctx context.Context, phone string, since time.Time) (int, error) {
 	var count int
 	err := r.db.QueryRow(ctx, "SELECT count(*) FROM otp_challenges WHERE phone=$1 AND created_at >= $2", phone, since).Scan(&count)
+	return count, mapErr(err, "OTP challenges not found")
+}
+
+func (r *OTPRepository) CountRecentByIP(ctx context.Context, ip string, since time.Time) (int, error) {
+	if strings.TrimSpace(ip) == "" {
+		return 0, nil
+	}
+	var count int
+	err := r.db.QueryRow(ctx, "SELECT count(*) FROM otp_challenges WHERE request_ip=$1 AND created_at >= $2", ip, since).Scan(&count)
 	return count, mapErr(err, "OTP challenges not found")
 }
 
@@ -1122,9 +1293,14 @@ func (r *OTPRepository) IncrementAttempts(ctx context.Context, id uuid.UUID) err
 	return execOne(tag, err, "OTP challenge not found")
 }
 
-func (r *OTPRepository) MarkVerified(ctx context.Context, id uuid.UUID, at time.Time) error {
+// MarkVerified consumes the challenge. The conditional update is what makes a
+// code single use even when two requests arrive at the same time.
+func (r *OTPRepository) MarkVerified(ctx context.Context, id uuid.UUID, at time.Time) (bool, error) {
 	tag, err := r.db.Exec(ctx, "UPDATE otp_challenges SET verified_at=$2 WHERE id=$1 AND verified_at IS NULL", id, at)
-	return execOne(tag, err, "OTP challenge not found")
+	if err != nil {
+		return false, mapErr(err, "OTP challenge not found")
+	}
+	return tag.RowsAffected() > 0, nil
 }
 
 type NotificationRepository struct{ db *pgxpool.Pool }

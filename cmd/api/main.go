@@ -11,9 +11,10 @@ import (
 	_ "time/tzdata"
 
 	"github.com/majid/omid-booking/internal/application"
-	notificationinfra "github.com/majid/omid-booking/internal/infrastructure/notification"
+	domainsms "github.com/majid/omid-booking/internal/domain/sms"
 	"github.com/majid/omid-booking/internal/infrastructure/postgres"
 	"github.com/majid/omid-booking/internal/infrastructure/security"
+	smsinfra "github.com/majid/omid-booking/internal/infrastructure/sms"
 	httpapi "github.com/majid/omid-booking/internal/interfaces/http"
 	"github.com/majid/omid-booking/internal/shared/config"
 	"github.com/majid/omid-booking/internal/shared/logger"
@@ -38,6 +39,8 @@ func main() {
 	}
 	defer pool.Close()
 
+	files := postgres.NewFileRepository(pool)
+	outbox := postgres.NewSMSRepository(pool)
 	repos := application.Repositories{
 		Users:         postgres.NewUserRepository(pool),
 		Businesses:    postgres.NewBusinessRepository(pool),
@@ -49,11 +52,30 @@ func main() {
 		Referrals:     postgres.NewReferralRepository(pool),
 		OTPs:          postgres.NewOTPRepository(pool),
 		Notifications: postgres.NewNotificationRepository(pool),
+		Files:         files,
+		Sessions:      postgres.NewSessionRepository(pool),
+		SMS:           outbox,
 	}
+
 	hasher := security.NewBcryptHasher(bcrypt.DefaultCost)
 	jwtManager := security.NewJWTManager(cfg.JWTSecret, cfg.JWTIssuer, cfg.AccessTokenTTL)
-	services := application.NewServices(repos, hasher, jwtManager, notificationinfra.NewMockSender())
-	router := httpapi.NewRouter(services, jwtManager, cfg, log)
+	notifier := application.NewNotifier(repos.Notifications, outbox, cfg.SMSMaxAttempts)
+	services := application.NewServices(repos, hasher, jwtManager, notifier, application.Options{
+		AccessTokenTTL:  cfg.AccessTokenTTL,
+		RefreshTokenTTL: cfg.RefreshTokenTTL,
+		ExposeOTPCode:   cfg.OTPExposeCode,
+		OTPCodeLength:   cfg.OTPCodeLength,
+		OTPTTL:          cfg.OTPTTL,
+	})
+	router := httpapi.NewRouter(services, files, jwtManager, cfg, log)
+
+	// SMS is delivered by a background worker reading the outbox, so a slow or
+	// failing provider never delays or rolls back a booking.
+	provider := selectSMSProvider(cfg, log)
+	dispatcher := smsinfra.NewDispatcher(outbox, provider, log, smsinfra.DispatcherOptions{
+		Interval: cfg.SMSPollInterval,
+	})
+	go dispatcher.Run(ctx)
 
 	server := &http.Server{
 		Addr:              ":" + cfg.HTTPPort,
@@ -65,7 +87,7 @@ func main() {
 	}
 
 	go func() {
-		log.Info("starting api", zap.String("addr", server.Addr))
+		log.Info("starting api", zap.String("addr", server.Addr), zap.String("sms_provider", provider.Name()))
 		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatal("http server failed", zap.Error(err))
 		}
@@ -76,5 +98,23 @@ func main() {
 	defer cancel()
 	if err := server.Shutdown(shutdownCtx); err != nil {
 		log.Error("graceful shutdown failed", zap.Error(err))
+	}
+}
+
+// selectSMSProvider picks the configured vendor. Production refuses the
+// development logger, so queued messages fail loudly in the outbox instead of
+// being silently discarded.
+func selectSMSProvider(cfg config.Config, log *zap.Logger) domainsms.Provider {
+	switch cfg.SMSProvider {
+	case "", "log":
+		if cfg.IsProduction() {
+			log.Error("no SMS provider configured in production; messages will stay queued and fail",
+				zap.String("hint", "set SMS_PROVIDER and its credentials"))
+			return smsinfra.UnavailableProvider{}
+		}
+		return smsinfra.NewLogProvider(log)
+	default:
+		log.Error("unknown SMS provider", zap.String("provider", cfg.SMSProvider))
+		return smsinfra.UnavailableProvider{}
 	}
 }

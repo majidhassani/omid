@@ -21,24 +21,37 @@ const (
 	StatusNoShow              Status = "NO_SHOW"
 )
 
+// Source records how a booking reached the system. Manual bookings are taken
+// by the owner over the phone or in person and skip the online acceptance
+// window that applies to the public page.
+type Source string
+
+const (
+	SourceOnline   Source = "ONLINE"
+	SourceCustomer Source = "CUSTOMER"
+	SourceManual   Source = "MANUAL"
+)
+
 type Booking struct {
-	ID            uuid.UUID  `json:"id"`
-	CustomerID    *uuid.UUID `json:"customer_id,omitempty"`
-	CustomerName  string     `json:"customer_name"`
-	CustomerPhone string     `json:"customer_phone"`
-	BusinessID    uuid.UUID  `json:"business_id"`
-	ServiceID     uuid.UUID  `json:"service_id"`
-	StaffID       *uuid.UUID `json:"staff_id,omitempty"`
-	StartTime     time.Time  `json:"start_time"`
-	EndTime       time.Time  `json:"end_time"`
-	Status        Status     `json:"status"`
-	Notes         string     `json:"notes"`
-	TrackingToken string     `json:"-"`
-	Service       *Reference `json:"service,omitempty"`
-	Staff         *Reference `json:"staff,omitempty"`
-	CreatedAt     time.Time  `json:"created_at"`
-	UpdatedAt     time.Time  `json:"updated_at"`
-	DeletedAt     *time.Time `json:"deleted_at,omitempty"`
+	ID             uuid.UUID  `json:"id"`
+	CustomerID     *uuid.UUID `json:"customer_id,omitempty"`
+	CustomerName   string     `json:"customer_name"`
+	CustomerPhone  string     `json:"customer_phone"`
+	BusinessID     uuid.UUID  `json:"business_id"`
+	ServiceID      uuid.UUID  `json:"service_id"`
+	StaffID        *uuid.UUID `json:"staff_id,omitempty"`
+	StartTime      time.Time  `json:"start_time"`
+	EndTime        time.Time  `json:"end_time"`
+	Status         Status     `json:"status"`
+	Source         Source     `json:"source"`
+	Notes          string     `json:"notes"`
+	TrackingToken  string     `json:"-"`
+	IdempotencyKey string     `json:"-"`
+	Service        *Reference `json:"service,omitempty"`
+	Staff          *Reference `json:"staff,omitempty"`
+	CreatedAt      time.Time  `json:"created_at"`
+	UpdatedAt      time.Time  `json:"updated_at"`
+	DeletedAt      *time.Time `json:"deleted_at,omitempty"`
 }
 
 type Reference struct {
@@ -80,23 +93,44 @@ func New(customerID *uuid.UUID, businessID, serviceID uuid.UUID, staffID *uuid.U
 		StaffID:    staffID,
 		StartTime:  start,
 		EndTime:    end,
-		Status:     StatusPending,
+		Status:     StatusConfirmed,
+		Source:     SourceCustomer,
 		Notes:      strings.TrimSpace(notes),
 		CreatedAt:  now,
 		UpdatedAt:  now,
 	}, nil
 }
 
+// NewGuest creates a booking made from the public page. It is confirmed on the
+// spot: the owner never has to approve it, and the slot becomes unavailable to
+// everyone else as soon as it is stored.
 func NewGuest(businessID, serviceID uuid.UUID, staffID *uuid.UUID, start time.Time, durationMinutes int, name, phone, notes, trackingToken string) (*Booking, error) {
 	b, err := New(nil, businessID, serviceID, staffID, start, durationMinutes, notes)
 	if err != nil {
 		return nil, err
 	}
+	b.Source = SourceOnline
 	b.CustomerName = strings.TrimSpace(name)
 	b.CustomerPhone = strings.TrimSpace(phone)
 	b.TrackingToken = trackingToken
 	if b.CustomerName == "" || b.CustomerPhone == "" || b.TrackingToken == "" {
 		return nil, apperror.New(apperror.Invalid, "customer name, phone, and tracking token are required")
+	}
+	return b, nil
+}
+
+// NewManual creates a booking the owner took by phone or in person.
+func NewManual(businessID, serviceID uuid.UUID, staffID *uuid.UUID, start time.Time, durationMinutes int, name, phone, notes, idempotencyKey string) (*Booking, error) {
+	b, err := New(nil, businessID, serviceID, staffID, start, durationMinutes, notes)
+	if err != nil {
+		return nil, err
+	}
+	b.Source = SourceManual
+	b.CustomerName = strings.TrimSpace(name)
+	b.CustomerPhone = strings.TrimSpace(phone)
+	b.IdempotencyKey = strings.TrimSpace(idempotencyKey)
+	if b.CustomerName == "" || b.CustomerPhone == "" {
+		return nil, apperror.New(apperror.Invalid, "customer name and phone are required")
 	}
 	return b, nil
 }
@@ -143,7 +177,12 @@ func (s Status) Valid() bool {
 type Repository interface {
 	Create(ctx context.Context, booking *Booking) error
 	FindByID(ctx context.Context, id uuid.UUID) (*Booking, error)
+	FindByIdempotencyKey(ctx context.Context, businessID uuid.UUID, key string) (*Booking, error)
 	UpdateStatus(ctx context.Context, id uuid.UUID, status Status) error
 	HasStaffConflict(ctx context.Context, staffID uuid.UUID, start, end time.Time, excludeBookingID *uuid.UUID) (bool, error)
+	HasBusinessConflict(ctx context.Context, businessID uuid.UUID, start, end time.Time, excludeBookingID *uuid.UUID) (bool, error)
+	// ListActiveBetween returns the bookings that still occupy time in a range,
+	// so a whole day of slots can be generated with one query.
+	ListActiveBetween(ctx context.Context, businessID uuid.UUID, from, to time.Time) ([]Booking, error)
 	List(ctx context.Context, filter ListFilter) ([]Booking, int, error)
 }

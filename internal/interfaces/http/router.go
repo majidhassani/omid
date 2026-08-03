@@ -8,12 +8,13 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/majid/omid-booking/internal/application"
 	"github.com/majid/omid-booking/internal/domain/auth"
+	"github.com/majid/omid-booking/internal/domain/file"
 	"github.com/majid/omid-booking/internal/domain/user"
 	"github.com/majid/omid-booking/internal/shared/config"
 	"go.uber.org/zap"
 )
 
-func NewRouter(services application.Services, issuer auth.TokenIssuer, cfg config.Config, log *zap.Logger) *gin.Engine {
+func NewRouter(services application.Services, files file.Repository, issuer auth.TokenIssuer, cfg config.Config, log *zap.Logger) *gin.Engine {
 	if cfg.Environment == "production" {
 		gin.SetMode(gin.ReleaseMode)
 	}
@@ -21,8 +22,8 @@ func NewRouter(services application.Services, issuer auth.TokenIssuer, cfg confi
 	r.Use(gin.Recovery(), requestIDMiddleware(), loggerMiddleware(log))
 	corsConfig := cors.Config{
 		AllowOrigins:     cfg.CORSAllowedOrigins,
-		AllowMethods:     []string{"GET", "POST", "PATCH", "DELETE", "OPTIONS"},
-		AllowHeaders:     []string{"Authorization", "Content-Type", "Accept", "Origin", "X-Requested-With", "X-Request-ID"},
+		AllowMethods:     []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"},
+		AllowHeaders:     []string{"Authorization", "Content-Type", "Accept", "Origin", "X-Requested-With", "X-Request-ID", "X-Tracking-Token", "Idempotency-Key"},
 		ExposeHeaders:    []string{"X-Request-ID", "Retry-After"},
 		AllowCredentials: true,
 		MaxAge:           12 * time.Hour,
@@ -42,7 +43,7 @@ func NewRouter(services application.Services, issuer auth.TokenIssuer, cfg confi
 	}
 	r.Use(cors.New(corsConfig))
 
-	h := handler{services: services, cfg: cfg}
+	h := handler{services: services, files: files, cfg: cfg}
 	r.GET("/health", h.health)
 	r.StaticFile("/docs/openapi.yaml", "docs/openapi.yaml")
 	r.Static("/uploads", cfg.UploadDir)
@@ -53,6 +54,7 @@ func NewRouter(services application.Services, issuer auth.TokenIssuer, cfg confi
 	api.POST("/auth/login", h.login)
 	api.POST("/auth/otp/request", rateLimitMiddleware(10, time.Minute), h.requestOTP)
 	api.POST("/auth/otp/verify", rateLimitMiddleware(20, time.Minute), h.verifyOTP)
+	api.POST("/auth/refresh", rateLimitMiddleware(30, time.Minute), h.refreshSession)
 	api.GET("/public/businesses/:slug", h.getPublicBusiness)
 	api.POST("/public/bookings", rateLimitMiddleware(10, time.Minute), h.createGuestBooking)
 	api.GET("/public/bookings/:booking_id", h.getGuestBooking)
@@ -68,10 +70,21 @@ func NewRouter(services application.Services, issuer auth.TokenIssuer, cfg confi
 	protected := api.Group("")
 	protected.Use(authMiddleware(issuer))
 	protected.GET("/auth/me", h.me)
+	protected.POST("/auth/logout", h.logout)
 	protected.GET("/businesses/me", requireRoles(user.RoleBusinessOwner, user.RoleAdmin), h.listMyBusinesses)
+	protected.GET("/businesses/slug-availability", requireRoles(user.RoleBusinessOwner, user.RoleAdmin), h.checkSlugAvailability)
 
 	protected.POST("/businesses", requireRoles(user.RoleBusinessOwner, user.RoleAdmin), h.createBusiness)
 	protected.PATCH("/businesses/:business_id", requireRoles(user.RoleBusinessOwner, user.RoleAdmin), h.updateBusiness)
+	protected.POST("/businesses/:business_id/publish", requireRoles(user.RoleBusinessOwner, user.RoleAdmin), h.publishBusiness)
+	protected.POST("/businesses/:business_id/unpublish", requireRoles(user.RoleBusinessOwner, user.RoleAdmin), h.unpublishBusiness)
+
+	owner := protected.Group("/businesses/:business_id", requireRoles(user.RoleBusinessOwner, user.RoleAdmin))
+	owner.GET("/availability", h.getAvailability)
+	owner.PUT("/availability", h.replaceAvailability)
+	owner.PUT("/availability/dates/:date", h.setAvailabilityDate)
+	owner.DELETE("/availability/dates/:date", h.deleteAvailabilityDate)
+	owner.POST("/bookings/manual", h.createManualBooking)
 	protected.POST("/businesses/:business_id/services", requireRoles(user.RoleBusinessOwner, user.RoleAdmin), h.createService)
 	protected.PATCH("/businesses/:business_id/services/:service_id", requireRoles(user.RoleBusinessOwner, user.RoleAdmin), h.updateService)
 	protected.DELETE("/businesses/:business_id/services/:service_id", requireRoles(user.RoleBusinessOwner, user.RoleAdmin), h.deleteService)

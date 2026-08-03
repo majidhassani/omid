@@ -11,17 +11,17 @@ import (
 )
 
 type StaffMember struct {
-	ID                 uuid.UUID              `json:"id"`
-	BusinessID         uuid.UUID              `json:"business_id"`
-	UserID             *uuid.UUID             `json:"user_id,omitempty"`
-	Name               string                 `json:"name"`
-	Bio                string                 `json:"bio"`
-	Active             bool                   `json:"active"`
-	AssignedServiceIDs []uuid.UUID            `json:"assigned_service_ids"`
-	WorkingHours       []common.WorkingPeriod `json:"working_hours"`
-	CreatedAt          time.Time              `json:"created_at"`
-	UpdatedAt          time.Time              `json:"updated_at"`
-	DeletedAt          *time.Time             `json:"deleted_at,omitempty"`
+	ID                 uuid.UUID            `json:"id"`
+	BusinessID         uuid.UUID            `json:"business_id"`
+	UserID             *uuid.UUID           `json:"user_id,omitempty"`
+	Name               string               `json:"name"`
+	Bio                string               `json:"bio"`
+	Active             bool                 `json:"active"`
+	AssignedServiceIDs []uuid.UUID          `json:"assigned_service_ids"`
+	WeeklyHours        []common.WeeklyHours `json:"weekly_hours"`
+	CreatedAt          time.Time            `json:"created_at"`
+	UpdatedAt          time.Time            `json:"updated_at"`
+	DeletedAt          *time.Time           `json:"deleted_at,omitempty"`
 }
 
 func New(businessID uuid.UUID, userID *uuid.UUID, name, bio string, assigned []uuid.UUID) (*StaffMember, error) {
@@ -41,7 +41,7 @@ func New(businessID uuid.UUID, userID *uuid.UUID, name, bio string, assigned []u
 		Bio:                strings.TrimSpace(bio),
 		Active:             true,
 		AssignedServiceIDs: assigned,
-		WorkingHours:       common.DefaultWorkingHours(),
+		WeeklyHours:        common.DefaultWeeklyHours(),
 		CreatedAt:          now,
 		UpdatedAt:          now,
 	}, nil

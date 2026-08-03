@@ -1,8 +1,25 @@
 openapi: 3.0.3
 info:
   title: Omid Local Service Booking API
-  version: 2.1.0
-  description: REST API for Hora. OTP and SMS delivery are mocked; the current OTP is always 12345.
+  version: 3.0.0
+  description: >-
+    REST API for Hora.
+
+
+    Every response uses the success/message/data envelope. Failures add an
+    errors array whose first entry carries a stable, machine-readable `code`,
+    and validation failures also carry the exact `field` path, for example
+    `date_overrides[2].periods[0].close`.
+
+
+    All timestamps are RFC3339. Calendar dates and clock values in the schedule
+    are read in the business timezone.
+
+
+    OTP codes are random, short-lived, single-use, and bound to a phone and
+    purpose; only a hash is stored. In development the generated code is
+    returned as `data.debug_code` when `OTP_EXPOSE_CODE` is on. It is never
+    returned in production.
 servers:
   - url: http://localhost:8080
 security:
@@ -88,8 +105,12 @@ paths:
     post:
       tags: [Authentication]
       security: []
-      summary: Request a mocked owner OTP
-      description: Maximum 3 requests per phone in 10 minutes. No SMS is sent; mock_code is 12345.
+      summary: Send an owner verification code
+      description: >-
+        Issues a random, single-use code bound to the phone and purpose, queues
+        it for delivery, and stores only its hash. At most 3 codes per phone in
+        10 minutes, at most 15 per address in the same window, and at least 60
+        seconds between resends.
       requestBody:
         required: true
         content:
@@ -97,43 +118,521 @@ paths:
             schema: { $ref: "#/components/schemas/OTPRequest" }
             example: { phone: "09121234567", purpose: REGISTER }
       responses:
-        "200": { description: Mock OTP created and expires in five minutes }
-        "400": { description: Invalid phone or purpose }
-        "429": { description: Request limit reached }
+        "200":
+          description: Code sent and valid for five minutes.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/OTPRequestEnvelope" }
+        "422": { $ref: "#/components/responses/ValidationError" }
+        "429":
+          description: >-
+            Rate limited with code OTP_RATE_LIMITED. A resend that is too soon
+            also returns data.retry_after_seconds.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+              example:
+                success: false
+                message: a code was just sent; try again shortly
+                errors:
+                  - code: OTP_RATE_LIMITED
+                    message: a code was just sent; try again shortly
+                    retry_after_seconds: 42
   /api/v1/auth/otp/verify:
     post:
       tags: [Authentication]
       security: []
-      summary: Verify mocked OTP and register or log in an owner
+      summary: Verify a code and register or log in an owner
+      description: >-
+        Consumes the code and returns an access token plus a rotating refresh
+        token. The code cannot be used twice.
       requestBody:
         required: true
         content:
           application/json:
             schema: { $ref: "#/components/schemas/OTPVerifyRequest" }
-            example: { phone: "09121234567", code: "12345", full_name: "امید حسینی", role: BUSINESS_OWNER }
+            example: { phone: "09121234567", code: "418302", purpose: REGISTER, full_name: "امید حسینی", role: BUSINESS_OWNER }
       responses:
-        "200": { description: Phone verified and JWT issued }
-        "401": { description: Code is wrong, missing, or expired }
-        "429": { description: Failed-attempt limit reached }
+        "200":
+          description: Phone verified and a session issued.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AuthEnvelope" }
+        "401":
+          description: >-
+            Rejected with code OTP_INVALID, OTP_EXPIRED, OTP_ALREADY_USED, or
+            OTP_NOT_FOUND.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+              example:
+                success: false
+                message: code has expired
+                errors:
+                  - { code: OTP_EXPIRED, message: code has expired }
+        "422": { $ref: "#/components/responses/ValidationError" }
+        "429":
+          description: Too many failed attempts for this code, with code OTP_RATE_LIMITED.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+  /api/v1/auth/refresh:
+    post:
+      tags: [Authentication]
+      security: []
+      summary: Exchange a refresh token for a new session
+      description: >-
+        The presented token is revoked as its replacement is issued, so a token
+        can be used at most once. Replaying an already-rotated token is treated
+        as a leak and ends every session for that account.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RefreshRequest" }
+      responses:
+        "200":
+          description: A new access token and a new refresh token.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AuthEnvelope" }
+        "401":
+          description: Rejected with code REFRESH_TOKEN_INVALID.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /api/v1/auth/logout:
+    post:
+      tags: [Authentication]
+      summary: Revoke one session or every session
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/LogoutRequest" }
+            examples:
+              thisSession:
+                summary: End the current session
+                value: { refresh_token: 0Vv3n0Q7l5kXqZq2m8y1r4t6u8w0y2a4c6e8g0i2k4m }
+              everywhere:
+                summary: End every session for the account
+                value: { all_sessions: true }
+      responses:
+        "200":
+          description: Sessions revoked.
+          content:
+            application/json:
+              example:
+                success: true
+                message: signed out
+                data: { revoked_sessions: 1 }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: The refresh token belongs to another account.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+        "422": { $ref: "#/components/responses/ValidationError" }
   /api/v1/businesses/me:
     get:
       tags: [Businesses]
       summary: List businesses owned by the authenticated user
       responses:
-        "200": { description: Owner businesses including logo, timezone, working hours, date overrides, and online booking hours }
+        "200":
+          description: Owner businesses, each with logo and theme_colors.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          items:
+                            type: array
+                            items: { $ref: "#/components/schemas/Business" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+  /api/v1/businesses/slug-availability:
+    get:
+      tags: [Businesses]
+      summary: Check whether a public address is free
+      description: >-
+        Advisory guidance for the wizard only. The unique index on the slug is
+        the final authority, so create and update can still return SLUG_TAKEN.
+        An owner is never blocked by the slug of their own business.
+      parameters:
+        - name: slug
+          in: query
+          required: true
+          schema: { type: string, example: hora-beauty }
+      responses:
+        "200":
+          description: Whether the slug can be used.
+          content:
+            application/json:
+              examples:
+                available:
+                  value:
+                    success: true
+                    message: slug availability
+                    data: { slug: hora-beauty, available: true }
+                taken:
+                  value:
+                    success: true
+                    message: slug availability
+                    data: { slug: hora-beauty, available: false, reason: slug is already taken }
+                reserved:
+                  value:
+                    success: true
+                    message: slug availability
+                    data: { slug: admin, available: false, reason: slug is reserved }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "422": { $ref: "#/components/responses/ValidationError" }
+  /api/v1/businesses/{business_id}/publish:
+    post:
+      tags: [Businesses]
+      summary: Publish the public page
+      description: >-
+        Owner-controlled and separate from the admin review status. The page
+        only becomes bookable once it is both published and approved.
+      parameters:
+        - $ref: "#/components/parameters/BusinessID"
+      responses:
+        "200":
+          description: The business after publishing.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/BusinessEnvelope" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /api/v1/businesses/{business_id}/unpublish:
+    post:
+      tags: [Businesses]
+      summary: Take the public page down
+      parameters:
+        - $ref: "#/components/parameters/BusinessID"
+      responses:
+        "200":
+          description: The business after unpublishing.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/BusinessEnvelope" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /api/v1/businesses/{business_id}/availability:
+    get:
+      tags: [Availability]
+      summary: Read the schedule
+      parameters:
+        - $ref: "#/components/parameters/BusinessID"
+        - name: from
+          in: query
+          description: Narrows date_overrides and blocked_times. Omit to read everything.
+          schema: { type: string, format: date, example: "2026-08-01" }
+        - name: to
+          in: query
+          schema: { type: string, format: date, example: "2026-09-30" }
+      responses:
+        "200":
+          description: The schedule for this business.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/Availability" }
+              example:
+                success: true
+                message: availability
+                data:
+                  timezone: Asia/Tehran
+                  weekly_hours:
+                    - weekday: 6
+                      closed: false
+                      periods:
+                        - { open: "09:00", close: "13:00" }
+                        - { open: "15:00", close: "20:00" }
+                  date_overrides:
+                    - { date: "2026-08-08", closed: false, mode: PERIODS, periods: [{ open: "12:00", close: "19:00" }], explicit_slots: [] }
+                    - date: "2026-08-09"
+                      closed: false
+                      mode: EXPLICIT_SLOTS
+                      periods: []
+                      explicit_slots:
+                        - { start: "09:00" }
+                        - { start: "10:00" }
+                        - { start: "14:00" }
+                        - { start: "15:00" }
+                    - { date: "2026-08-10", closed: true, mode: PERIODS, periods: [], explicit_slots: [] }
+                  blocked_times:
+                    - id: 0f6b1a52-9c3d-4d61-9f2a-9a1f0c7b2e14
+                      start_time: "2026-08-10T14:00:00+03:30"
+                      end_time: "2026-08-10T15:30:00+03:30"
+                      reason: "جلسه شخصی"
+                  booking_settings:
+                    min_notice_minutes: 60
+                    booking_horizon_days: 60
+                    appointment_gap_minutes: 30
+                    reminder_minutes_before: 0
+                    online_booking_hours: { enabled: true, open: "07:00", close: "23:00" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    put:
+      tags: [Availability]
+      summary: Replace the whole schedule
+      description: >-
+        Atomic: the request is validated in full before anything is written, so
+        an invalid part leaves the stored schedule untouched. Omitting
+        booking_settings keeps the stored policy.
+      parameters:
+        - $ref: "#/components/parameters/BusinessID"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/AvailabilityRequest" }
+            example:
+              timezone: Asia/Tehran
+              weekly_hours:
+                - weekday: 6
+                  closed: false
+                  periods:
+                    - { open: "09:00", close: "13:00" }
+                    - { open: "15:00", close: "20:00" }
+              date_overrides:
+                - { date: "2026-08-08", closed: false, mode: PERIODS, periods: [{ open: "12:00", close: "19:00" }], explicit_slots: [] }
+                - date: "2026-08-09"
+                  closed: false
+                  mode: EXPLICIT_SLOTS
+                  periods: []
+                  explicit_slots:
+                    - { start: "09:00" }
+                    - { start: "10:00" }
+                    - { start: "14:00" }
+                    - { start: "15:00" }
+                - { date: "2026-08-10", closed: true, mode: PERIODS, periods: [], explicit_slots: [] }
+              blocked_times:
+                - start_time: "2026-08-10T14:00:00+03:30"
+                  end_time: "2026-08-10T15:30:00+03:30"
+                  reason: "جلسه شخصی"
+              booking_settings:
+                min_notice_minutes: 60
+                booking_horizon_days: 60
+                appointment_gap_minutes: 30
+                online_booking_hours: { enabled: true, open: "07:00", close: "23:00" }
+      responses:
+        "200":
+          description: The stored schedule, normalized and sorted.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/Availability" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/ValidationError" }
+  /api/v1/businesses/{business_id}/availability/dates/{date}:
+    put:
+      tags: [Availability]
+      summary: Replace the settings of one date
+      description: >-
+        Replaces that date's settings and its entire explicit_slots array
+        atomically, so the frontend can manage single hours and save them.
+      parameters:
+        - $ref: "#/components/parameters/BusinessID"
+        - $ref: "#/components/parameters/AvailabilityDate"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/DateOverrideRequest" }
+            examples:
+              explicitSlots:
+                summary: Manage the bookable hours one by one
+                value:
+                  closed: false
+                  mode: EXPLICIT_SLOTS
+                  periods: []
+                  explicit_slots:
+                    - { start: "09:00" }
+                    - { start: "10:00" }
+                    - { start: "14:00" }
+              closedDay:
+                summary: Close the date
+                value: { closed: true, mode: PERIODS, periods: [], explicit_slots: [] }
+      responses:
+        "200":
+          description: The stored date exception.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/DateOverride" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/ValidationError" }
+    delete:
+      tags: [Availability]
+      summary: Remove the exception for one date
+      description: The date follows weekly_hours again.
+      parameters:
+        - $ref: "#/components/parameters/BusinessID"
+        - $ref: "#/components/parameters/AvailabilityDate"
+      responses:
+        "200":
+          description: The exception was removed.
+          content:
+            application/json:
+              example:
+                success: true
+                message: availability date removed; the date follows the weekly schedule again
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404":
+          description: No exception exists for this date.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+        "422": { $ref: "#/components/responses/ValidationError" }
+  /api/v1/businesses/{business_id}/bookings/manual:
+    post:
+      tags: [Bookings]
+      summary: Record a booking taken by phone or in person
+      description: >-
+        The online acceptance window does not apply, but the schedule, blocked
+        times, and existing bookings are still checked. Repeating the request
+        with the same Idempotency-Key returns the booking that already exists.
+      parameters:
+        - $ref: "#/components/parameters/BusinessID"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ManualBookingRequest" }
+            example:
+              service_id: 20000000-0000-0000-0000-000000000001
+              staff_id: 30000000-0000-0000-0000-000000000001
+              start_time: "2026-08-08T12:00:00+03:30"
+              customer_name: علی رضایی
+              customer_phone: "09121234567"
+              notes: رزرو تلفنی
+      responses:
+        "200":
+          description: The idempotency key was already used; the original booking is returned.
+        "201":
+          description: The booking was recorded.
+          content:
+            application/json:
+              example:
+                success: true
+                message: booking created
+                data:
+                  id: 40000000-0000-0000-0000-000000000009
+                  business_id: 10000000-0000-0000-0000-000000000001
+                  service_id: 20000000-0000-0000-0000-000000000001
+                  staff_id: 30000000-0000-0000-0000-000000000001
+                  start_time: "2026-08-08T08:30:00Z"
+                  end_time: "2026-08-08T09:30:00Z"
+                  status: CONFIRMED
+                  source: MANUAL
+                  customer_name: علی رضایی
+                  customer_phone: "+989121234567"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: >-
+            The slot is taken (SLOT_UNAVAILABLE), the range is blocked
+            (TIME_BLOCKED), or the key belongs to a different booking
+            (IDEMPOTENCY_KEY_IN_USE).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+        "422": { $ref: "#/components/responses/ValidationError" }
   /api/v1/public/businesses/{slug}:
     get:
       tags: [Businesses]
       security: []
-      summary: Get an active business site by slug
+      summary: Get a published business site by slug
+      description: >-
+        Served only when the business is both published by its owner and
+        approved by an admin. booking_acceptance reports whether new online
+        requests are being taken right now.
       parameters:
         - name: slug
           in: path
           required: true
           schema: { type: string, pattern: "^[a-z0-9]+(?:-[a-z0-9]+)*$" }
       responses:
-        "200": { description: Business, active services, active staff, logo, timezone, working hours, date overrides, and online booking hours }
-        "404": { description: Slug not found or business is not active }
+        "200":
+          description: Business, active services, active staff, and booking acceptance.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          business: { $ref: "#/components/schemas/Business" }
+                          services: { type: array, items: { type: object } }
+                          staff: { type: array, items: { type: object } }
+                          booking_acceptance: { $ref: "#/components/schemas/BookingAcceptance" }
+              example:
+                success: true
+                message: public business
+                data:
+                  business:
+                    id: 10000000-0000-0000-0000-000000000001
+                    slug: hora-beauty
+                    name: سالن زیبایی هورا
+                    timezone: Asia/Tehran
+                    logo:
+                      file_id: 7a1d2f60-3c19-4a8e-9f2d-0b6c7a5e1d33
+                      url: https://cdn.example.com/businesses/logo.png
+                      mime_type: image/png
+                      width: 512
+                      height: 512
+                    theme_colors:
+                      primary: "#2563EB"
+                      secondary: "#0F172A"
+                      accent: "#F59E0B"
+                    published: true
+                    status: ACTIVE
+                  services: []
+                  staff: []
+                  booking_acceptance:
+                    is_open: false
+                    reopens_at: "2026-08-03T07:00:00+03:30"
+        "403":
+          description: >-
+            The page is not published (BUSINESS_NOT_PUBLISHED) or not yet
+            approved (BUSINESS_NOT_APPROVED).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+        "404": { $ref: "#/components/responses/NotFound" }
   /api/v1/businesses:
     get:
       tags: [Businesses]
@@ -364,7 +863,18 @@ paths:
       tags: [Bookings]
       security: []
       summary: View available booking slots
-      description: The requested date is interpreted in the business timezone. A matching date override is authoritative; otherwise the recurring weekday schedule is used.
+      description: >-
+        Slots are resolved in a fixed order: the business timezone and the local
+        date of the request, then a date override for that date if one exists,
+        then weekly_hours, then blocked times and active bookings, and finally
+        the service duration, appointment gap, minimum notice, and booking
+        horizon.
+
+
+        A closed date or a blocked range produces no slot. A slot is not offered
+        unless its full service duration and the mandatory gap after it fit
+        inside the working period. The gap is enforced identically for generated
+        slots and for explicit slots. Times are returned as RFC3339 instants.
       parameters:
         - name: service_id
           in: query
@@ -375,7 +885,8 @@ paths:
           schema: { type: string, format: uuid }
         - name: date
           in: query
-          schema: { type: string, format: date }
+          description: Local calendar date in the business timezone. Defaults to today there.
+          schema: { type: string, format: date, example: "2026-08-08" }
       responses:
         "200":
           description: Available slots
@@ -394,7 +905,20 @@ paths:
       tags: [Bookings]
       security: []
       summary: Create a guest booking without an account
-      description: Phone is normalized to +98. When staff_id is omitted, an available eligible staff member is selected automatically. The server checks the request time against online_booking_hours in the business timezone; these hours do not constrain the appointment start time. When enabled is false, request-time restriction is disabled.
+      description: >-
+        The booking is confirmed immediately: it is never PENDING, the owner has
+        nothing to approve, and the slot becomes unavailable to everyone else as
+        soon as it is stored. Two concurrent requests for the same slot cannot
+        both succeed, because the guarantee is enforced by the database rather
+        than by a check before the insert.
+
+
+        Phone is normalized to +98. When staff_id is omitted an available
+        eligible staff member is chosen automatically. The request time is
+        checked against online_booking_hours in the business timezone; those
+        hours limit when a request may be submitted, not when the appointment
+        may take place. This check is enforced on the server, so hiding the
+        button in the frontend is not sufficient.
       requestBody:
         required: true
         content:
@@ -409,19 +933,51 @@ paths:
               customer_phone: "09121234567"
               notes: ""
       responses:
-        "201": { description: Booking ID, PENDING status, and tracking token }
-        "409":
-          description: Staff conflict, no staff availability, or online booking is currently closed
+        "201":
+          description: The appointment is confirmed.
           content:
             application/json:
               example:
-                success: false
-                message: online booking is currently closed
-                errors:
-                  - code: ONLINE_BOOKING_CLOSED
-                    message: online booking is currently closed
-                    reopens_at: "2026-08-09T07:00:00+03:30"
-        "429": { description: Guest booking rate limit reached }
+                success: true
+                message: booking confirmed
+                data:
+                  booking_id: 40000000-0000-0000-0000-000000000009
+                  status: CONFIRMED
+                  tracking_token: 8Kq2v9Xr1TgpN4wZs6Ld0Ey3Bh7Ju5Ac1Fo8Mi2Pn4
+                  start_time: "2026-07-20T06:30:00Z"
+                  end_time: "2026-07-20T07:30:00Z"
+        "403":
+          description: >-
+            The page is not published (BUSINESS_NOT_PUBLISHED) or not approved
+            (BUSINESS_NOT_APPROVED).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+        "409":
+          description: >-
+            The slot was taken between display and submission
+            (SLOT_UNAVAILABLE), the range is blocked (TIME_BLOCKED), or online
+            requests are closed (ONLINE_BOOKING_CLOSED, with reopens_at).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+              examples:
+                slotTaken:
+                  value:
+                    success: false
+                    message: this time slot is no longer available
+                    errors:
+                      - { code: SLOT_UNAVAILABLE, message: this time slot is no longer available }
+                acceptanceClosed:
+                  value:
+                    success: false
+                    message: online booking is closed
+                    errors:
+                      - code: ONLINE_BOOKING_CLOSED
+                        message: online booking is closed
+                        reopens_at: "2026-08-03T07:00:00+03:30"
+        "422": { $ref: "#/components/responses/ValidationError" }
+        "429": { $ref: "#/components/responses/RateLimited" }
   /api/v1/public/bookings/{booking_id}:
     get:
       tags: [Bookings]
@@ -626,7 +1182,11 @@ paths:
     post:
       tags: [Uploads]
       summary: Upload a business image
-      description: Requires BUSINESS_OWNER or ADMIN. Accepts JPEG, PNG, and WebP up to 5MB.
+      description: >-
+        Requires BUSINESS_OWNER or ADMIN. Accepts JPEG, PNG, and WebP up to 5MB,
+        with a minimum of 64x64 pixels for formats whose dimensions can be read.
+        The returned file_id is what business create and update accept as
+        logo_file_id; binary or base64 data is never sent inside business JSON.
       requestBody:
         required: true
         content:
@@ -637,8 +1197,30 @@ paths:
               properties:
                 image: { type: string, format: binary }
       responses:
-        "201": { description: Public image URL, MIME type, and byte size }
-        "400": { description: Missing, oversized, or unsupported image }
+        "201":
+          description: The stored file.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/UploadedFile" }
+              example:
+                success: true
+                message: image uploaded
+                data:
+                  file_id: 7a1d2f60-3c19-4a8e-9f2d-0b6c7a5e1d33
+                  url: http://localhost:8080/uploads/7a1d2f60.png
+                  mime_type: image/png
+                  width: 512
+                  height: 512
+                  size_bytes: 48213
+                  created_at: "2026-08-03T08:00:00Z"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "422": { $ref: "#/components/responses/ValidationError" }
   /api/v1/admin/users:
     get:
       tags: [Admin]
@@ -748,6 +1330,85 @@ components:
       required: true
       description: Opaque token returned when the guest booking was created.
       schema: { type: string, minLength: 32 }
+    AvailabilityDate:
+      name: date
+      in: path
+      required: true
+      description: Local calendar date, read in the business timezone.
+      schema: { type: string, format: date, example: "2026-08-08" }
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: >-
+        Repeating a request with the same key returns the booking that was
+        already created instead of making a second one.
+      schema: { type: string, maxLength: 200 }
+  responses:
+    Unauthorized:
+      description: Missing or invalid credentials.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+          example:
+            success: false
+            message: missing bearer token
+            errors:
+              - { code: UNAUTHENTICATED, message: missing bearer token }
+    Forbidden:
+      description: Authenticated, but not allowed to act on this resource.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+          example:
+            success: false
+            message: not allowed to manage this business
+            errors:
+              - { code: FORBIDDEN, message: not allowed to manage this business }
+    NotFound:
+      description: The resource does not exist.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+          example:
+            success: false
+            message: business not found
+            errors:
+              - { code: NOT_FOUND, message: business not found }
+    Conflict:
+      description: The request conflicts with the current state.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+          example:
+            success: false
+            message: this time slot is no longer available
+            errors:
+              - { code: SLOT_UNAVAILABLE, message: this time slot is no longer available }
+    ValidationError:
+      description: >-
+        The body failed validation. Each error names the exact field path, for
+        example date_overrides[2].periods[0].close.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+          example:
+            success: false
+            message: close must use HH:mm or 24:00
+            errors:
+              - code: VALIDATION_ERROR
+                field: date_overrides[2].periods[0].close
+                message: close must use HH:mm or 24:00
+    RateLimited:
+      description: Too many requests. Retry-After is set when a wait is known.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+          example:
+            success: false
+            message: request limit reached; try again later
+            errors:
+              - { code: RATE_LIMITED, message: request limit reached; try again later }
   schemas:
     Envelope:
       type: object
@@ -759,6 +1420,34 @@ components:
           type: array
           items: { type: object }
         meta: { type: object }
+    ErrorEnvelope:
+      type: object
+      description: >-
+        Every failure uses this envelope. errors[0].code is a stable,
+        machine-readable value; errors[0].field is present for validation
+        failures and carries the exact path of the offending field.
+      properties:
+        success: { type: boolean, example: false }
+        message: { type: string }
+        errors:
+          type: array
+          items:
+            type: object
+            properties:
+              code:
+                type: string
+                description: >-
+                  Stable error code. Known values include VALIDATION_ERROR,
+                  NOT_FOUND, FORBIDDEN, UNAUTHENTICATED, RATE_LIMITED,
+                  SLOT_UNAVAILABLE, ONLINE_BOOKING_CLOSED, BUSINESS_CLOSED,
+                  TIME_BLOCKED, SLOT_NOT_OFFERED, OUTSIDE_WORKING_HOURS,
+                  MIN_NOTICE_REQUIRED, BOOKING_HORIZON_EXCEEDED, SLUG_TAKEN,
+                  SLUG_RESERVED, BUSINESS_NOT_PUBLISHED, BUSINESS_NOT_APPROVED,
+                  IDEMPOTENCY_KEY_IN_USE, REFRESH_TOKEN_INVALID, OTP_EXPIRED,
+                  OTP_INVALID, OTP_RATE_LIMITED, OTP_ALREADY_USED, and
+                  OTP_NOT_FOUND.
+              message: { type: string }
+              field: { type: string, description: Exact field path, for validation failures only. }
     RegisterRequest:
       type: object
       required: [username, password]
@@ -776,16 +1465,34 @@ components:
     OTPRequest:
       type: object
       required: [phone, purpose]
+      description: >-
+        Issues a short-lived, single-use code bound to this phone and purpose.
+        Only a hash of the code is stored. Requests are limited per phone, per
+        address, and by a minimum interval between resends.
       properties:
-        phone: { type: string, example: "09121234567" }
+        phone: { type: string, example: "09121234567", description: Normalized to +98 form. }
         purpose: { type: string, enum: [REGISTER, LOGIN] }
+    OTPRequestEnvelope:
+      allOf:
+        - $ref: "#/components/schemas/Envelope"
+      example:
+        success: true
+        message: verification code sent
+        data:
+          phone: "+989121234567"
+          purpose: REGISTER
+          expires_at: "2026-08-03T07:05:00Z"
     OTPVerifyRequest:
       type: object
       required: [phone, code]
+      description: >-
+        Consumes the code and starts a session. A code issued for one purpose
+        cannot satisfy the other.
       properties:
         phone: { type: string, example: "09121234567" }
-        code: { type: string, example: "12345" }
-        full_name: { type: string, maxLength: 120 }
+        code: { type: string, example: "418302" }
+        purpose: { type: string, enum: [REGISTER, LOGIN], default: REGISTER }
+        full_name: { type: string, maxLength: 120, description: Required when registering. }
         role: { type: string, enum: [BUSINESS_OWNER], default: BUSINESS_OWNER }
     AuthEnvelope:
       allOf:
@@ -795,6 +1502,8 @@ components:
         message: logged in
         data:
           access_token: eyJhbGciOiJIUzI1NiIs...
+          refresh_token: 0Vv3n0Q7l5kXqZq2m8y1r4t6u8w0y2a4c6e8g0i2k4m
+          expires_at: "2026-08-04T08:00:00Z"
           user:
             id: 00000000-0000-0000-0000-000000000003
             username: customer
@@ -804,35 +1513,219 @@ components:
     WorkingPeriod:
       type: object
       required: [weekday, closed]
-      description: Recurring local-time schedule. Open days require open < close in HH:mm format.
+      description: >-
+        Legacy single-interval weekday schedule. Still accepted on create and
+        update, and still returned alongside weekly_hours, where each weekday
+        maps onto exactly one period. Prefer WeeklyHours for new integrations.
       properties:
-        weekday: { type: integer, minimum: 0, maximum: 6 }
+        weekday: { type: integer, minimum: 0, maximum: 6, description: "Sunday is 0." }
         open: { type: string, example: "09:00" }
         close: { type: string, example: "17:00" }
         closed: { type: boolean }
-    AvailabilityOverride:
+    Period:
       type: object
-      required: [date, closed]
-      description: Authoritative schedule for one local calendar date. Open days require open < close; duplicate dates are rejected.
+      required: [open, close]
+      description: One open interval inside a single local day. close must be after open.
+      properties:
+        open: { type: string, pattern: "^(?:[01][0-9]|2[0-3]):[0-5][0-9]$", example: "09:00" }
+        close:
+          type: string
+          description: HH:mm, or 24:00 for a shift that runs until midnight.
+          example: "13:00"
+    WeeklyHours:
+      type: object
+      required: [weekday]
+      description: >-
+        Repeating default schedule for one weekday. Several periods per day are
+        supported, so a break can be expressed as the space between them.
+      properties:
+        weekday: { type: integer, minimum: 0, maximum: 6, description: "Sunday is 0." }
+        closed: { type: boolean, default: false }
+        periods:
+          type: array
+          items: { $ref: "#/components/schemas/Period" }
+    ExplicitSlot:
+      type: object
+      required: [start]
+      properties:
+        start: { type: string, pattern: "^(?:[01][0-9]|2[0-3]):[0-5][0-9]$", example: "09:00" }
+    DateOverride:
+      type: object
+      required: [date]
+      description: >-
+        Schedule for one local calendar date. It takes complete precedence over
+        weekly_hours for that date, and the pair (business_id, date) is unique.
+        In PERIODS mode slots are generated from periods and the service
+        duration; in EXPLICIT_SLOTS mode exactly the listed start times are
+        offered, so removing an hour leaves that time free. Only the field named
+        by mode may carry values: sending both is rejected with HTTP 422.
       properties:
         date: { type: string, format: date, example: "2026-08-08" }
-        open: { type: string, pattern: "^(?:[01][0-9]|2[0-3]):[0-5][0-9]$", example: "12:00" }
-        close: { type: string, pattern: "^(?:[01][0-9]|2[0-3]):[0-5][0-9]$", example: "19:00" }
-        closed: { type: boolean }
+        closed:
+          type: boolean
+          default: false
+          description: When true no slot at all is generated for the date.
+        mode: { type: string, enum: [PERIODS, EXPLICIT_SLOTS], default: PERIODS }
+        periods:
+          type: array
+          items: { $ref: "#/components/schemas/Period" }
+        explicit_slots:
+          type: array
+          description: Returned unique and sorted, interpreted in the business timezone.
+          items: { $ref: "#/components/schemas/ExplicitSlot" }
+    BlockedTime:
+      type: object
+      required: [start_time, end_time]
+      description: Temporarily closes an absolute range without changing the schedule.
+      properties:
+        id: { type: string, format: uuid, description: Generated when omitted. }
+        start_time: { type: string, format: date-time, example: "2026-08-10T14:00:00+03:30" }
+        end_time: { type: string, format: date-time, example: "2026-08-10T15:30:00+03:30" }
+        reason: { type: string, maxLength: 300, example: "جلسه شخصی" }
     OnlineBookingHours:
       type: object
       required: [enabled]
-      description: Limits only when a new public booking request may be submitted. With enabled=false there is no request-time restriction. With enabled=true, open > close means the window crosses midnight; open == close is rejected with HTTP 422.
+      description: >-
+        Limits only when a new public booking request may be submitted, not when
+        the appointment itself may take place. With enabled=false requests are
+        accepted around the clock. With enabled=true, open > close means the
+        window crosses midnight, and open == close also means around the clock.
       properties:
         enabled: { type: boolean }
         open: { type: string, pattern: "^(?:[01][0-9]|2[0-3]):[0-5][0-9]$", example: "07:00" }
         close: { type: string, pattern: "^(?:[01][0-9]|2[0-3]):[0-5][0-9]$", example: "23:00" }
+    BookingSettings:
+      type: object
+      description: Booking policy shared by every source of slots.
+      properties:
+        min_notice_minutes:
+          type: integer
+          minimum: 0
+          maximum: 43200
+          default: 0
+          description: Not applied to the owner's manual bookings.
+          example: 60
+        booking_horizon_days:
+          type: integer
+          minimum: 1
+          maximum: 730
+          default: 60
+          description: Not applied to the owner's manual bookings.
+        appointment_gap_minutes:
+          type: integer
+          minimum: 0
+          maximum: 480
+          default: 0
+          description: >-
+            Minimum distance between the end of one appointment and the start of
+            the next. Zero means back to back. It is enforced identically for
+            generated slots and for explicit slots, and a slot is not offered
+            unless its full service duration and this gap fit inside the working
+            period.
+          example: 30
+        reminder_minutes_before:
+          type: integer
+          minimum: 0
+          maximum: 43200
+          default: 0
+          description: Queues a reminder SMS this many minutes before the appointment. Zero disables it.
+        online_booking_hours: { $ref: "#/components/schemas/OnlineBookingHours" }
+    Availability:
+      type: object
+      description: The single source of truth for when a business can be booked.
+      properties:
+        timezone: { type: string, example: Asia/Tehran }
+        weekly_hours:
+          type: array
+          items: { $ref: "#/components/schemas/WeeklyHours" }
+        date_overrides:
+          type: array
+          items: { $ref: "#/components/schemas/DateOverride" }
+        blocked_times:
+          type: array
+          items: { $ref: "#/components/schemas/BlockedTime" }
+        booking_settings: { $ref: "#/components/schemas/BookingSettings" }
+    AvailabilityRequest:
+      allOf:
+        - $ref: "#/components/schemas/Availability"
+        - type: object
+          properties:
+            working_hours:
+              type: array
+              description: >-
+                Backwards-compatible alternative to weekly_hours. It is used
+                only when weekly_hours is absent or empty.
+              items: { $ref: "#/components/schemas/WorkingPeriod" }
+    DateOverrideRequest:
+      type: object
+      description: >-
+        Replaces the settings of one date, including its whole explicit_slots
+        array, atomically. The date comes from the path.
+      properties:
+        closed: { type: boolean, default: false }
+        mode: { type: string, enum: [PERIODS, EXPLICIT_SLOTS], default: PERIODS }
+        periods:
+          type: array
+          items: { $ref: "#/components/schemas/Period" }
+        explicit_slots:
+          type: array
+          items: { $ref: "#/components/schemas/ExplicitSlot" }
+    ThemeColors:
+      type: object
+      required: [primary, secondary, accent]
+      description: >-
+        Exactly three brand colours, each in full #RRGGBB form. Values are
+        normalized to uppercase. An incomplete object is rejected with HTTP 422.
+      properties:
+        primary: { type: string, pattern: "^#[0-9A-Fa-f]{6}$", example: "#2563EB" }
+        secondary: { type: string, pattern: "^#[0-9A-Fa-f]{6}$", example: "#0F172A" }
+        accent: { type: string, pattern: "^#[0-9A-Fa-f]{6}$", example: "#F59E0B" }
+    Logo:
+      type: object
+      nullable: true
+      description: >-
+        The business logo, or null when none is set. The same field name and
+        shape is used by every endpoint that returns a full business.
+      properties:
+        file_id: { type: string, format: uuid }
+        url: { type: string, format: uri, example: "https://cdn.example.com/businesses/logo.png" }
+        mime_type: { type: string, example: image/png }
+        width: { type: integer, nullable: true, example: 512 }
+        height: { type: integer, nullable: true, example: 512 }
+    UploadedFile:
+      type: object
+      description: An uploaded image, referenced elsewhere by file_id.
+      properties:
+        file_id: { type: string, format: uuid }
+        url: { type: string, format: uri }
+        mime_type: { type: string, enum: [image/jpeg, image/png, image/webp] }
+        width: { type: integer, nullable: true }
+        height: { type: integer, nullable: true }
+        size_bytes: { type: integer, format: int64 }
+        created_at: { type: string, format: date-time }
+    BookingAcceptance:
+      type: object
+      description: Whether the public page may take new requests right now.
+      properties:
+        is_open: { type: boolean }
+        reopens_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: Null while acceptance is open.
+          example: "2026-08-03T07:00:00+03:30"
     CreateBusinessRequest:
       type: object
-      required: [slug, name, category, latitude, longitude]
+      required: [slug, name, category, latitude, longitude, theme_colors]
       properties:
-        owner_id: { type: string, format: uuid }
-        slug: { type: string, pattern: "^[a-z0-9]+(?:-[a-z0-9]+)*$", example: hora-beauty }
+        owner_id: { type: string, format: uuid, description: Admins only; owners always create for themselves. }
+        slug:
+          type: string
+          pattern: "^[a-z0-9]+(?:-[a-z0-9]+)*$"
+          minLength: 3
+          maxLength: 80
+          description: Unique and case-insensitive. System names such as admin, api, dashboard, and create are reserved.
+          example: hora-beauty
         name: { type: string }
         description: { type: string }
         category: { type: string }
@@ -840,20 +1733,27 @@ components:
         latitude: { type: number, format: double }
         longitude: { type: number, format: double }
         phone: { type: string }
-        logo_url: { type: string, format: uri }
+        logo_file_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: >-
+            Id returned by POST /api/v1/uploads/images. Optional, but when sent
+            it must reference an image uploaded by the same owner.
+        theme_colors: { $ref: "#/components/schemas/ThemeColors" }
         cover_image_url: { type: string }
         gallery_image_urls:
           type: array
           items: { type: string }
+        weekly_hours:
+          type: array
+          items: { $ref: "#/components/schemas/WeeklyHours" }
         working_hours:
           type: array
-          items:
-            $ref: "#/components/schemas/WorkingPeriod"
+          description: Legacy alternative to weekly_hours, used only when weekly_hours is absent.
+          items: { $ref: "#/components/schemas/WorkingPeriod" }
         timezone: { type: string, example: Asia/Tehran, default: Asia/Tehran }
-        availability_overrides:
-          type: array
-          items: { $ref: "#/components/schemas/AvailabilityOverride" }
-        online_booking_hours: { $ref: "#/components/schemas/OnlineBookingHours" }
+        booking_settings: { $ref: "#/components/schemas/BookingSettings" }
     UpdateBusinessRequest:
       type: object
       properties:
@@ -865,17 +1765,66 @@ components:
         latitude: { type: number, format: double }
         longitude: { type: number, format: double }
         phone: { type: string }
-        logo_url: { type: string, format: uri }
+        logo_file_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: >-
+            Sending null removes the logo. Omitting the field leaves it
+            unchanged. The previous file is not deleted immediately.
+        theme_colors:
+          allOf:
+            - $ref: "#/components/schemas/ThemeColors"
+          description: Replaces all three colours at once; a partial object is rejected with HTTP 422.
         cover_image_url: { type: string }
         gallery_image_urls: { type: array, items: { type: string } }
-        working_hours: { type: array, items: { $ref: "#/components/schemas/WorkingPeriod" } }
-        timezone: { type: string, example: Asia/Tehran }
-        availability_overrides:
+        weekly_hours: { type: array, items: { $ref: "#/components/schemas/WeeklyHours" } }
+        working_hours:
           type: array
-          description: Complete replacement when present; an empty array removes all overrides.
-          items: { $ref: "#/components/schemas/AvailabilityOverride" }
-        online_booking_hours: { $ref: "#/components/schemas/OnlineBookingHours" }
-        status: { type: string, enum: [PENDING, ACTIVE, INACTIVE] }
+          description: Legacy alternative to weekly_hours, used only when weekly_hours is absent.
+          items: { $ref: "#/components/schemas/WorkingPeriod" }
+        timezone: { type: string, example: Asia/Tehran }
+        booking_settings: { $ref: "#/components/schemas/BookingSettings" }
+        status: { type: string, enum: [PENDING, ACTIVE, INACTIVE], description: Admins only. }
+    Business:
+      type: object
+      description: >-
+        A full business. Every endpoint that returns one uses this shape, so
+        logo and theme_colors are always present and always named the same way.
+      properties:
+        id: { type: string, format: uuid }
+        owner_id: { type: string, format: uuid }
+        slug: { type: string }
+        name: { type: string }
+        description: { type: string }
+        category: { type: string }
+        address: { type: string }
+        latitude: { type: number, format: double }
+        longitude: { type: number, format: double }
+        phone: { type: string }
+        logo: { $ref: "#/components/schemas/Logo" }
+        theme_colors: { $ref: "#/components/schemas/ThemeColors" }
+        cover_image_url: { type: string }
+        gallery_image_urls: { type: array, items: { type: string } }
+        timezone: { type: string, example: Asia/Tehran }
+        weekly_hours: { type: array, items: { $ref: "#/components/schemas/WeeklyHours" } }
+        working_hours:
+          type: array
+          description: Legacy view of weekly_hours, kept for existing clients.
+          items: { $ref: "#/components/schemas/WorkingPeriod" }
+        booking_settings: { $ref: "#/components/schemas/BookingSettings" }
+        published:
+          type: boolean
+          description: Owner-controlled. Separate from the admin review status.
+        published_at: { type: string, format: date-time, nullable: true }
+        status:
+          type: string
+          enum: [PENDING, ACTIVE, INACTIVE]
+          description: Admin review status. Only ACTIVE businesses can be booked.
+        average_rating: { type: number, format: double }
+        review_count: { type: integer }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
     BusinessEnvelope:
       allOf:
         - $ref: "#/components/schemas/Envelope"
@@ -884,7 +1833,32 @@ components:
         message: business created
         data:
           id: 10000000-0000-0000-0000-000000000001
-          name: Omid Barber Studio
+          slug: hora-beauty
+          name: سالن زیبایی هورا
+          timezone: Asia/Tehran
+          logo:
+            file_id: 7a1d2f60-3c19-4a8e-9f2d-0b6c7a5e1d33
+            url: https://cdn.example.com/businesses/logo.png
+            mime_type: image/png
+            width: 512
+            height: 512
+          theme_colors:
+            primary: "#2563EB"
+            secondary: "#0F172A"
+            accent: "#F59E0B"
+          weekly_hours:
+            - weekday: 6
+              closed: false
+              periods:
+                - { open: "09:00", close: "13:00" }
+                - { open: "15:00", close: "20:00" }
+          booking_settings:
+            min_notice_minutes: 60
+            booking_horizon_days: 60
+            appointment_gap_minutes: 30
+            reminder_minutes_before: 0
+            online_booking_hours: { enabled: true, open: "07:00", close: "23:00" }
+          published: false
           status: PENDING
     CreateServiceRequest:
       type: object
@@ -913,10 +1887,46 @@ components:
         assigned_service_ids:
           type: array
           items: { type: string, format: uuid }
+        weekly_hours:
+          type: array
+          description: The member's own schedule, intersected with the business schedule when slots are generated.
+          items: { $ref: "#/components/schemas/WeeklyHours" }
         working_hours:
           type: array
+          description: Legacy alternative to weekly_hours.
           items:
             $ref: "#/components/schemas/WorkingPeriod"
+    ManualBookingRequest:
+      type: object
+      required: [service_id, start_time, customer_name, customer_phone]
+      description: >-
+        An appointment the owner took by phone or in person. The online
+        acceptance window does not apply, but the schedule, blocked times, and
+        existing bookings are still checked.
+      properties:
+        service_id: { type: string, format: uuid }
+        staff_id: { type: string, format: uuid, nullable: true }
+        start_time: { type: string, format: date-time, example: "2026-08-08T12:00:00+03:30" }
+        customer_name: { type: string, maxLength: 120, example: علی رضایی }
+        customer_phone: { type: string, example: "09121234567", description: Normalized to +98 form. }
+        notes: { type: string, maxLength: 1000, example: رزرو تلفنی }
+    RefreshRequest:
+      type: object
+      required: [refresh_token]
+      properties:
+        refresh_token: { type: string }
+    LogoutRequest:
+      type: object
+      description: Send refresh_token to end one session, or all_sessions to end every session.
+      properties:
+        refresh_token: { type: string }
+        all_sessions: { type: boolean, default: false }
+    SlugAvailability:
+      type: object
+      properties:
+        slug: { type: string }
+        available: { type: boolean }
+        reason: { type: string, description: Present only when available is false. }
     CreateBookingRequest:
       type: object
       required: [business_id, service_id, start_time]

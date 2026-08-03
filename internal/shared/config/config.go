@@ -14,25 +14,66 @@ type Config struct {
 	JWTSecret          string
 	JWTIssuer          string
 	AccessTokenTTL     time.Duration
+	RefreshTokenTTL    time.Duration
 	CORSAllowedOrigins []string
 	CORSAllowAll       bool
 	UploadDir          string
 	PublicBaseURL      string
+
+	// SMSProvider selects the outbound SMS vendor. "log" only records what it
+	// would have sent and is refused in production.
+	SMSProvider     string
+	SMSMaxAttempts  int
+	SMSPollInterval time.Duration
+
+	OTPCodeLength int
+	OTPTTL        time.Duration
+	// OTPExposeCode returns the generated code in the API response so the flow
+	// can be exercised without a provider. It is forced off in production.
+	OTPExposeCode bool
 }
 
 func Load() Config {
-	return Config{
+	cfg := Config{
 		Environment:        getEnv("APP_ENV", "development"),
 		HTTPPort:           getEnv("HTTP_PORT", "8080"),
 		DatabaseURL:        getEnv("DATABASE_URL", "postgres://booking:booking@localhost:5432/booking?sslmode=disable"),
 		JWTSecret:          getEnv("JWT_SECRET", "development-only-change-me"),
 		JWTIssuer:          getEnv("JWT_ISSUER", "omid-booking"),
 		AccessTokenTTL:     getDurationEnv("ACCESS_TOKEN_TTL", 24*time.Hour),
+		RefreshTokenTTL:    getDurationEnv("REFRESH_TOKEN_TTL", 30*24*time.Hour),
 		CORSAllowedOrigins: splitCSV(getEnv("CORS_ALLOWED_ORIGINS", "*")),
 		CORSAllowAll:       getBoolEnv("CORS_ALLOW_ALL", true),
 		UploadDir:          getEnv("UPLOAD_DIR", "uploads"),
 		PublicBaseURL:      strings.TrimRight(getEnv("PUBLIC_BASE_URL", ""), "/"),
+		SMSProvider:        strings.ToLower(getEnv("SMS_PROVIDER", "log")),
+		SMSMaxAttempts:     getIntEnv("SMS_MAX_ATTEMPTS", 5),
+		SMSPollInterval:    getDurationEnv("SMS_POLL_INTERVAL", 10*time.Second),
+		OTPCodeLength:      getIntEnv("OTP_CODE_LENGTH", 5),
+		OTPTTL:             getDurationEnv("OTP_TTL", 5*time.Minute),
+		OTPExposeCode:      getBoolEnv("OTP_EXPOSE_CODE", true),
 	}
+	if cfg.IsProduction() {
+		// Nothing in production may hand out verification codes over the API.
+		cfg.OTPExposeCode = false
+	}
+	return cfg
+}
+
+func (c Config) IsProduction() bool {
+	return strings.EqualFold(c.Environment, "production")
+}
+
+func getIntEnv(key string, fallback int) int {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback
+	}
+	value, err := strconv.Atoi(raw)
+	if err != nil {
+		return fallback
+	}
+	return value
 }
 
 func getBoolEnv(key string, fallback bool) bool {

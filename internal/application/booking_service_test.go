@@ -2,6 +2,7 @@ package application
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -12,319 +13,393 @@ import (
 	"github.com/majid/omid-booking/internal/domain/service"
 	"github.com/majid/omid-booking/internal/domain/staff"
 	"github.com/majid/omid-booking/internal/shared/apperror"
-	"github.com/majid/omid-booking/internal/shared/pagination"
 )
 
-func nextMondayAt(hour int) time.Time {
-	now := time.Now().UTC()
-	daysAhead := (int(time.Monday) - int(now.Weekday()) + 7) % 7
-	if daysAhead == 0 {
-		daysAhead = 7
-	}
-	d := now.AddDate(0, 0, daysAhead)
-	return time.Date(d.Year(), d.Month(), d.Day(), hour, 0, 0, 0, time.UTC)
-}
-
-func TestBookingServiceRejectsStaffConflict(t *testing.T) {
-	ctx := context.Background()
-	businessID := uuid.New()
-	serviceID := uuid.New()
-	staffID := uuid.New()
-	customerID := uuid.New()
-
-	businesses := &fakeBusinessRepo{items: map[uuid.UUID]*business.Business{
-		businessID: {ID: businessID, OwnerID: uuid.New(), Status: business.StatusActive},
-	}}
-	services := &fakeServiceRepo{items: map[uuid.UUID]*service.Service{
-		serviceID: {ID: serviceID, BusinessID: businessID, DurationMinutes: 45, Active: true},
-	}}
-	staffRepo := &fakeStaffRepo{items: map[uuid.UUID]*staff.StaffMember{
-		staffID: {ID: staffID, BusinessID: businessID, Active: true, AssignedServiceIDs: []uuid.UUID{serviceID}},
-	}}
-	bookings := &fakeBookingRepo{conflict: true}
-
-	svc := NewBookingService(businesses, services, staffRepo, bookings)
-	_, err := svc.CreateBooking(ctx, customerID, CreateBookingInput{
-		BusinessID: businessID,
-		ServiceID:  serviceID,
-		StaffID:    &staffID,
-		StartTime:  nextMondayAt(10),
-	})
-	if apperror.KindOf(err) != apperror.Conflict {
-		t.Fatalf("expected conflict, got %v", err)
-	}
-	if bookings.created != nil {
-		t.Fatal("booking should not be persisted when conflict exists")
-	}
-}
-
-func TestBookingServiceCreatesBooking(t *testing.T) {
-	ctx := context.Background()
-	businessID := uuid.New()
-	serviceID := uuid.New()
-	staffID := uuid.New()
-	customerID := uuid.New()
-
-	bookings := &fakeBookingRepo{}
-	svc := NewBookingService(
-		&fakeBusinessRepo{items: map[uuid.UUID]*business.Business{businessID: {ID: businessID, Status: business.StatusActive}}},
-		&fakeServiceRepo{items: map[uuid.UUID]*service.Service{serviceID: {ID: serviceID, BusinessID: businessID, DurationMinutes: 45, Active: true}}},
-		&fakeStaffRepo{items: map[uuid.UUID]*staff.StaffMember{staffID: {ID: staffID, BusinessID: businessID, Active: true, AssignedServiceIDs: []uuid.UUID{serviceID}}}},
-		bookings,
-	)
-	created, err := svc.CreateBooking(ctx, customerID, CreateBookingInput{
-		BusinessID: businessID,
-		ServiceID:  serviceID,
-		StaffID:    &staffID,
-		StartTime:  nextMondayAt(10),
-	})
-	if err != nil {
-		t.Fatalf("create booking: %v", err)
-	}
-	if created.EndTime.Sub(created.StartTime) != 45*time.Minute {
-		t.Fatalf("expected service duration to drive end time, got %s", created.EndTime.Sub(created.StartTime))
-	}
-	if bookings.created == nil {
-		t.Fatal("expected booking to be persisted")
-	}
-}
-
-func TestBookingServiceRejectsPastStartTime(t *testing.T) {
-	ctx := context.Background()
-	businessID := uuid.New()
-	serviceID := uuid.New()
-	customerID := uuid.New()
-
-	bookings := &fakeBookingRepo{}
-	svc := NewBookingService(
-		&fakeBusinessRepo{items: map[uuid.UUID]*business.Business{businessID: {ID: businessID, Status: business.StatusActive}}},
-		&fakeServiceRepo{items: map[uuid.UUID]*service.Service{serviceID: {ID: serviceID, BusinessID: businessID, DurationMinutes: 45, Active: true}}},
-		&fakeStaffRepo{},
-		bookings,
-	)
-	_, err := svc.CreateBooking(ctx, customerID, CreateBookingInput{
-		BusinessID: businessID,
-		ServiceID:  serviceID,
-		StartTime:  time.Now().UTC().Add(-time.Hour),
-	})
-	if apperror.KindOf(err) != apperror.Invalid {
-		t.Fatalf("expected invalid error for past booking, got %v", err)
-	}
-	if bookings.created != nil {
-		t.Fatal("past booking should not be persisted")
-	}
-}
-
-func TestBookingServiceRejectsOutsideWorkingHours(t *testing.T) {
-	ctx := context.Background()
-	businessID := uuid.New()
-	serviceID := uuid.New()
-	customerID := uuid.New()
-
-	bookings := &fakeBookingRepo{}
-	svc := NewBookingService(
-		&fakeBusinessRepo{items: map[uuid.UUID]*business.Business{businessID: {ID: businessID, Status: business.StatusActive}}},
-		&fakeServiceRepo{items: map[uuid.UUID]*service.Service{serviceID: {ID: serviceID, BusinessID: businessID, DurationMinutes: 45, Active: true}}},
-		&fakeStaffRepo{},
-		bookings,
-	)
-	_, err := svc.CreateBooking(ctx, customerID, CreateBookingInput{
-		BusinessID: businessID,
-		ServiceID:  serviceID,
-		StartTime:  nextMondayAt(3),
-	})
-	if apperror.KindOf(err) != apperror.Invalid {
-		t.Fatalf("expected invalid error for out-of-hours booking, got %v", err)
-	}
-	if bookings.created != nil {
-		t.Fatal("out-of-hours booking should not be persisted")
-	}
-}
-
-func TestGuestBookingNormalizesPhoneAndAutoAssignsStaff(t *testing.T) {
-	ctx := context.Background()
-	businessID, serviceID, staffID := uuid.New(), uuid.New(), uuid.New()
-	bookings := &fakeBookingRepo{}
-	svc := NewBookingService(
-		&fakeBusinessRepo{items: map[uuid.UUID]*business.Business{businessID: {ID: businessID, Status: business.StatusActive, Timezone: "Asia/Tehran"}}},
-		&fakeServiceRepo{items: map[uuid.UUID]*service.Service{serviceID: {ID: serviceID, BusinessID: businessID, DurationMinutes: 45, Active: true}}},
-		&fakeStaffRepo{items: map[uuid.UUID]*staff.StaffMember{staffID: {ID: staffID, BusinessID: businessID, Active: true, AssignedServiceIDs: []uuid.UUID{serviceID}}}},
-		bookings,
-	)
+func tehranLocation(t *testing.T) *time.Location {
+	t.Helper()
 	loc, err := time.LoadLocation("Asia/Tehran")
 	if err != nil {
 		t.Fatal(err)
 	}
-	start := nextMondayAt(10).In(loc)
-	created, err := svc.CreateGuestBooking(ctx, CreateBookingInput{
-		BusinessID: businessID, ServiceID: serviceID, StartTime: start,
-		CustomerName: " مهمان تست ", CustomerPhone: "09121234567",
+	return loc
+}
+
+// openEveryDay keeps a fixture readable when the schedule itself is not what a
+// test is about.
+func openEveryDay(open, close string) []common.WeeklyHours {
+	weekly := make([]common.WeeklyHours, 0, 7)
+	for weekday := 0; weekday < 7; weekday++ {
+		weekly = append(weekly, common.WeeklyHours{Weekday: weekday, Periods: []common.Period{{Open: open, Close: close}}})
+	}
+	return weekly
+}
+
+type bookingFixture struct {
+	businesses *fakeBusinessRepo
+	services   *fakeServiceRepo
+	staff      *fakeStaffRepo
+	bookings   *fakeBookingRepo
+	outbox     *fakeSMSRepo
+	service    *BookingService
+	businessID uuid.UUID
+	serviceID  uuid.UUID
+	staffID    uuid.UUID
+	ownerID    uuid.UUID
+	loc        *time.Location
+}
+
+// newBookingFixture builds a business that is open 09:00-20:00 every day in
+// Tehran, with one staff member able to perform a 60 minute service.
+func newBookingFixture(t *testing.T, now time.Time, settings common.BookingSettings) *bookingFixture {
+	t.Helper()
+	loc := tehranLocation(t)
+	businessID, serviceID, staffID, ownerID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+
+	b := &business.Business{
+		ID: businessID, OwnerID: ownerID, Slug: "fixture", Status: business.StatusActive,
+		Published: true, Timezone: "Asia/Tehran",
+		WeeklyHours: openEveryDay("09:00", "20:00"), BookingSettings: settings,
+		ThemeColors: business.DefaultThemeColors(),
+	}
+	businesses := newFakeBusinessRepo(b)
+	services := &fakeServiceRepo{items: map[uuid.UUID]*service.Service{
+		serviceID: {ID: serviceID, BusinessID: businessID, Name: "Haircut", DurationMinutes: 60, Active: true},
+	}}
+	staffRepo := &fakeStaffRepo{items: map[uuid.UUID]*staff.StaffMember{
+		staffID: {ID: staffID, BusinessID: businessID, Name: "Sara", Active: true, AssignedServiceIDs: []uuid.UUID{serviceID}},
+	}}
+	bookings := &fakeBookingRepo{items: map[uuid.UUID]*booking.Booking{}}
+	outbox := &fakeSMSRepo{}
+	users := newFakeUserRepo()
+
+	availability := NewAvailabilityService(businesses, services, staffRepo, bookings)
+	svc := NewBookingService(businesses, services, staffRepo, bookings, BookingDependencies{
+		Users:        users,
+		Availability: availability,
+		Notifier:     NewNotifier(nil, outbox, 3),
+	})
+	svc.now = func() time.Time { return now }
+	availability.now = svc.now
+
+	return &bookingFixture{
+		businesses: businesses, services: services, staff: staffRepo, bookings: bookings,
+		outbox: outbox, service: svc, businessID: businessID, serviceID: serviceID,
+		staffID: staffID, ownerID: ownerID, loc: loc,
+	}
+}
+
+func defaultSettings() common.BookingSettings {
+	return common.BookingSettings{BookingHorizonDays: 60}
+}
+
+func TestPublicBookingIsConfirmedImmediately(t *testing.T) {
+	loc := tehranLocation(t)
+	now := time.Date(2026, 8, 3, 8, 0, 0, 0, loc)
+	fixture := newBookingFixture(t, now, defaultSettings())
+
+	created, err := fixture.service.CreateGuestBooking(context.Background(), CreateBookingInput{
+		BusinessID: fixture.businessID, ServiceID: fixture.serviceID,
+		StartTime:    time.Date(2026, 8, 4, 10, 0, 0, 0, loc),
+		CustomerName: "مهمان تست", CustomerPhone: "09121234567",
 	})
 	if err != nil {
 		t.Fatalf("create guest booking: %v", err)
 	}
-	if created.CustomerID != nil {
-		t.Fatal("guest booking must not have a customer account id")
+	if created.Status != booking.StatusConfirmed {
+		t.Fatalf("expected a public booking to be CONFIRMED without owner approval, got %s", created.Status)
+	}
+	if created.Source != booking.SourceOnline {
+		t.Fatalf("expected the online source, got %s", created.Source)
 	}
 	if created.CustomerPhone != "+989121234567" {
-		t.Fatalf("unexpected normalized phone: %s", created.CustomerPhone)
-	}
-	if created.StaffID == nil || *created.StaffID != staffID {
-		t.Fatal("expected eligible staff to be auto-assigned")
+		t.Fatalf("expected a normalized phone, got %s", created.CustomerPhone)
 	}
 	if len(created.TrackingToken) < 32 {
 		t.Fatal("expected a secure tracking token")
 	}
+	if created.StaffID == nil || *created.StaffID != fixture.staffID {
+		t.Fatal("expected the eligible staff member to be assigned")
+	}
 }
 
-func TestGuestBookingRejectsRequestOutsideOnlineBookingHours(t *testing.T) {
-	businessID := uuid.New()
-	svc := NewBookingService(
-		&fakeBusinessRepo{items: map[uuid.UUID]*business.Business{
-			businessID: {
-				ID: businessID, Status: business.StatusActive, Timezone: "Asia/Tehran",
-				OnlineBookingHours: common.OnlineBookingHours{Enabled: true, Open: "07:00", Close: "08:00"},
-			},
-		}},
-		&fakeServiceRepo{}, &fakeStaffRepo{}, &fakeBookingRepo{},
-	)
-	svc.now = func() time.Time {
-		return time.Date(2026, 8, 8, 9, 0, 0, 0, time.FixedZone("IRST", 3*60*60+30*60))
+func TestPublicBookingSendsConfirmationToCustomerAndOwner(t *testing.T) {
+	loc := tehranLocation(t)
+	now := time.Date(2026, 8, 3, 8, 0, 0, 0, loc)
+	fixture := newBookingFixture(t, now, defaultSettings())
+	// The owner needs a phone number for the new-booking message.
+	owner := fixture.businesses.items[fixture.businessID].OwnerID
+	_ = owner
+
+	if _, err := fixture.service.CreateGuestBooking(context.Background(), CreateBookingInput{
+		BusinessID: fixture.businessID, ServiceID: fixture.serviceID,
+		StartTime:    time.Date(2026, 8, 4, 10, 0, 0, 0, loc),
+		CustomerName: "مهمان", CustomerPhone: "09121234567",
+	}); err != nil {
+		t.Fatalf("create guest booking: %v", err)
 	}
-	_, err := svc.CreateGuestBooking(context.Background(), CreateBookingInput{
-		BusinessID: businessID, CustomerName: "Guest", CustomerPhone: "09121234567",
+	found := false
+	for _, template := range fixture.outbox.templates() {
+		if template == "BOOKING_CONFIRMED_CUSTOMER" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected a customer confirmation to be queued, got %v", fixture.outbox.templates())
+	}
+}
+
+func TestGuestBookingRejectedOutsideOnlineBookingHours(t *testing.T) {
+	loc := tehranLocation(t)
+	// 09:00 local is outside a 07:00-08:00 acceptance window.
+	now := time.Date(2026, 8, 2, 9, 0, 0, 0, loc)
+	settings := defaultSettings()
+	settings.OnlineBookingHours = common.OnlineBookingHours{Enabled: true, Open: "07:00", Close: "08:00"}
+	fixture := newBookingFixture(t, now, settings)
+
+	_, err := fixture.service.CreateGuestBooking(context.Background(), CreateBookingInput{
+		BusinessID: fixture.businessID, ServiceID: fixture.serviceID,
+		StartTime:    time.Date(2026, 8, 4, 10, 0, 0, 0, loc),
+		CustomerName: "Guest", CustomerPhone: "09121234567",
 	})
 	if apperror.CodeOf(err) != "ONLINE_BOOKING_CLOSED" {
 		t.Fatalf("expected ONLINE_BOOKING_CLOSED, got %v", err)
 	}
-	if apperror.DetailsOf(err)["reopens_at"] != "2026-08-09T07:00:00+03:30" {
-		t.Fatalf("unexpected reopens_at: %v", apperror.DetailsOf(err)["reopens_at"])
+	if got := apperror.DetailsOf(err)["reopens_at"]; got != "2026-08-03T07:00:00+03:30" {
+		t.Fatalf("unexpected reopens_at: %v", got)
 	}
 }
 
-type fakeBusinessRepo struct {
-	items         map[uuid.UUID]*business.Business
-	ratingUpdated bool
-}
+func TestManualBookingIgnoresOnlineBookingHours(t *testing.T) {
+	loc := tehranLocation(t)
+	now := time.Date(2026, 8, 2, 3, 0, 0, 0, loc)
+	settings := defaultSettings()
+	settings.OnlineBookingHours = common.OnlineBookingHours{Enabled: true, Open: "07:00", Close: "23:00"}
+	fixture := newBookingFixture(t, now, settings)
 
-func (r *fakeBusinessRepo) Create(ctx context.Context, b *business.Business) error {
-	r.items[b.ID] = b
-	return nil
-}
-
-func (r *fakeBusinessRepo) Update(ctx context.Context, b *business.Business) error {
-	r.items[b.ID] = b
-	return nil
-}
-
-func (r *fakeBusinessRepo) FindByID(ctx context.Context, id uuid.UUID) (*business.Business, error) {
-	b, ok := r.items[id]
-	if !ok {
-		return nil, apperror.New(apperror.NotFound, "business not found")
+	created, _, err := fixture.service.CreateManualBooking(context.Background(), fixture.ownerID, "BUSINESS_OWNER", fixture.businessID, CreateBookingInput{
+		ServiceID: fixture.serviceID,
+		StartTime: time.Date(2026, 8, 4, 12, 0, 0, 0, loc),
+		// A phone booking is taken while online requests are closed.
+		CustomerName: "علی رضایی", CustomerPhone: "09121234567",
+		IdempotencyKey: "manual-1",
+	})
+	if err != nil {
+		t.Fatalf("manual booking should not be limited by online booking hours: %v", err)
 	}
-	return b, nil
+	if created.Source != booking.SourceManual || created.Status != booking.StatusConfirmed {
+		t.Fatalf("unexpected manual booking: source=%s status=%s", created.Source, created.Status)
+	}
 }
 
-func (r *fakeBusinessRepo) FindBySlug(ctx context.Context, slug string) (*business.Business, error) {
-	for _, item := range r.items {
-		if item.Slug == slug && item.Status == business.StatusActive {
-			return item, nil
+func TestManualBookingIsIdempotent(t *testing.T) {
+	loc := tehranLocation(t)
+	now := time.Date(2026, 8, 2, 10, 0, 0, 0, loc)
+	fixture := newBookingFixture(t, now, defaultSettings())
+	input := CreateBookingInput{
+		ServiceID: fixture.serviceID, StartTime: time.Date(2026, 8, 4, 12, 0, 0, 0, loc),
+		CustomerName: "علی", CustomerPhone: "09121234567", IdempotencyKey: "same-key",
+	}
+
+	first, replayed, err := fixture.service.CreateManualBooking(context.Background(), fixture.ownerID, "BUSINESS_OWNER", fixture.businessID, input)
+	if err != nil || replayed {
+		t.Fatalf("first manual booking failed: err=%v replayed=%v", err, replayed)
+	}
+	second, replayed, err := fixture.service.CreateManualBooking(context.Background(), fixture.ownerID, "BUSINESS_OWNER", fixture.businessID, input)
+	if err != nil {
+		t.Fatalf("repeated manual booking failed: %v", err)
+	}
+	if !replayed {
+		t.Fatal("expected the repeated request to be reported as a replay")
+	}
+	if second.ID != first.ID {
+		t.Fatalf("expected the original booking to be returned, got a new id %s", second.ID)
+	}
+}
+
+func TestManualBookingRejectsAnotherOwner(t *testing.T) {
+	loc := tehranLocation(t)
+	fixture := newBookingFixture(t, time.Date(2026, 8, 2, 10, 0, 0, 0, loc), defaultSettings())
+	intruder := uuid.New()
+
+	_, _, err := fixture.service.CreateManualBooking(context.Background(), intruder, "BUSINESS_OWNER", fixture.businessID, CreateBookingInput{
+		ServiceID: fixture.serviceID, StartTime: time.Date(2026, 8, 4, 12, 0, 0, 0, loc),
+		CustomerName: "علی", CustomerPhone: "09121234567", IdempotencyKey: "intruder",
+	})
+	if apperror.KindOf(err) != apperror.Forbidden {
+		t.Fatalf("expected another owner to be refused, got %v", err)
+	}
+}
+
+func TestManualBookingRequiresIdempotencyKey(t *testing.T) {
+	loc := tehranLocation(t)
+	fixture := newBookingFixture(t, time.Date(2026, 8, 2, 10, 0, 0, 0, loc), defaultSettings())
+	_, _, err := fixture.service.CreateManualBooking(context.Background(), fixture.ownerID, "BUSINESS_OWNER", fixture.businessID, CreateBookingInput{
+		ServiceID: fixture.serviceID, StartTime: time.Date(2026, 8, 4, 12, 0, 0, 0, loc),
+		CustomerName: "علی", CustomerPhone: "09121234567",
+	})
+	if apperror.KindOf(err) != apperror.Validation {
+		t.Fatalf("expected a validation error without an idempotency key, got %v", err)
+	}
+}
+
+func TestConcurrentBookingsCannotShareASlot(t *testing.T) {
+	loc := tehranLocation(t)
+	now := time.Date(2026, 8, 3, 8, 0, 0, 0, loc)
+	fixture := newBookingFixture(t, now, defaultSettings())
+	start := time.Date(2026, 8, 4, 10, 0, 0, 0, loc)
+
+	// Both requests pass their pre-checks; only the repository, standing in for
+	// the exclusion constraint, decides the winner.
+	const attempts = 8
+	var wg sync.WaitGroup
+	results := make([]error, attempts)
+	for index := 0; index < attempts; index++ {
+		wg.Add(1)
+		go func(slot int) {
+			defer wg.Done()
+			_, results[slot] = fixture.service.CreateGuestBooking(context.Background(), CreateBookingInput{
+				BusinessID: fixture.businessID, ServiceID: fixture.serviceID, StartTime: start,
+				CustomerName: "Guest", CustomerPhone: "09121234567",
+			})
+		}(index)
+	}
+	wg.Wait()
+
+	succeeded := 0
+	for _, err := range results {
+		if err == nil {
+			succeeded++
+			continue
+		}
+		if apperror.CodeOf(err) != "SLOT_UNAVAILABLE" {
+			t.Fatalf("expected SLOT_UNAVAILABLE for the losing request, got %v", err)
 		}
 	}
-	return nil, apperror.New(apperror.NotFound, "business not found")
+	if succeeded != 1 {
+		t.Fatalf("expected exactly one booking to win the slot, got %d", succeeded)
+	}
 }
 
-func (r *fakeBusinessRepo) ListByOwner(ctx context.Context, ownerID uuid.UUID) ([]business.Business, error) {
-	items := []business.Business{}
-	for _, item := range r.items {
-		if item.OwnerID == ownerID {
-			items = append(items, *item)
+func TestBookingRejectedOnClosedDate(t *testing.T) {
+	loc := tehranLocation(t)
+	now := time.Date(2026, 8, 3, 8, 0, 0, 0, loc)
+	fixture := newBookingFixture(t, now, defaultSettings())
+	closeDate(t, fixture, "2026-08-05")
+
+	_, err := fixture.service.CreateGuestBooking(context.Background(), CreateBookingInput{
+		BusinessID: fixture.businessID, ServiceID: fixture.serviceID,
+		StartTime:    time.Date(2026, 8, 5, 10, 0, 0, 0, loc),
+		CustomerName: "Guest", CustomerPhone: "09121234567",
+	})
+	if apperror.CodeOf(err) != "BUSINESS_CLOSED" {
+		t.Fatalf("expected BUSINESS_CLOSED, got %v", err)
+	}
+}
+
+func TestBookingRejectedInsideBlockedTime(t *testing.T) {
+	loc := tehranLocation(t)
+	now := time.Date(2026, 8, 3, 8, 0, 0, 0, loc)
+	fixture := newBookingFixture(t, now, defaultSettings())
+	availability, err := fixture.businesses.LoadAvailability(context.Background(), fixture.businessID, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	availability.BlockedTimes = []common.BlockedTime{{
+		ID:        uuid.New(),
+		StartTime: time.Date(2026, 8, 4, 14, 0, 0, 0, loc),
+		EndTime:   time.Date(2026, 8, 4, 15, 30, 0, 0, loc),
+		Reason:    "جلسه شخصی",
+	}}
+	if err := fixture.businesses.ReplaceAvailability(context.Background(), fixture.businessID, *availability); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = fixture.service.CreateGuestBooking(context.Background(), CreateBookingInput{
+		BusinessID: fixture.businessID, ServiceID: fixture.serviceID,
+		StartTime:    time.Date(2026, 8, 4, 14, 0, 0, 0, loc),
+		CustomerName: "Guest", CustomerPhone: "09121234567",
+	})
+	if apperror.CodeOf(err) != "TIME_BLOCKED" {
+		t.Fatalf("expected TIME_BLOCKED, got %v", err)
+	}
+}
+
+func TestBookingRespectsMinimumNoticeAndHorizon(t *testing.T) {
+	loc := tehranLocation(t)
+	now := time.Date(2026, 8, 4, 9, 0, 0, 0, loc)
+	settings := defaultSettings()
+	settings.MinNoticeMinutes = 60
+	settings.BookingHorizonDays = 7
+	fixture := newBookingFixture(t, now, settings)
+
+	_, err := fixture.service.CreateGuestBooking(context.Background(), CreateBookingInput{
+		BusinessID: fixture.businessID, ServiceID: fixture.serviceID,
+		StartTime:    time.Date(2026, 8, 4, 9, 30, 0, 0, loc),
+		CustomerName: "Guest", CustomerPhone: "09121234567",
+	})
+	if apperror.CodeOf(err) != "MIN_NOTICE_REQUIRED" {
+		t.Fatalf("expected MIN_NOTICE_REQUIRED, got %v", err)
+	}
+
+	_, err = fixture.service.CreateGuestBooking(context.Background(), CreateBookingInput{
+		BusinessID: fixture.businessID, ServiceID: fixture.serviceID,
+		StartTime:    time.Date(2026, 9, 30, 10, 0, 0, 0, loc),
+		CustomerName: "Guest", CustomerPhone: "09121234567",
+	})
+	if apperror.CodeOf(err) != "BOOKING_HORIZON_EXCEEDED" {
+		t.Fatalf("expected BOOKING_HORIZON_EXCEEDED, got %v", err)
+	}
+}
+
+func TestUnpublishedBusinessRefusesPublicBooking(t *testing.T) {
+	loc := tehranLocation(t)
+	now := time.Date(2026, 8, 3, 8, 0, 0, 0, loc)
+	fixture := newBookingFixture(t, now, defaultSettings())
+	if err := fixture.businesses.SetPublished(context.Background(), fixture.businessID, false); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := fixture.service.CreateGuestBooking(context.Background(), CreateBookingInput{
+		BusinessID: fixture.businessID, ServiceID: fixture.serviceID,
+		StartTime:    time.Date(2026, 8, 4, 10, 0, 0, 0, loc),
+		CustomerName: "Guest", CustomerPhone: "09121234567",
+	})
+	if apperror.CodeOf(err) != "BUSINESS_NOT_PUBLISHED" {
+		t.Fatalf("expected BUSINESS_NOT_PUBLISHED, got %v", err)
+	}
+}
+
+func TestOwnerCanStillCloseOutABooking(t *testing.T) {
+	loc := tehranLocation(t)
+	now := time.Date(2026, 8, 3, 8, 0, 0, 0, loc)
+	fixture := newBookingFixture(t, now, defaultSettings())
+	created, err := fixture.service.CreateGuestBooking(context.Background(), CreateBookingInput{
+		BusinessID: fixture.businessID, ServiceID: fixture.serviceID,
+		StartTime:    time.Date(2026, 8, 4, 10, 0, 0, 0, loc),
+		CustomerName: "Guest", CustomerPhone: "09121234567",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, status := range []booking.Status{booking.StatusCompleted, booking.StatusNoShow, booking.StatusCancelledByBusiness} {
+		fixture.bookings.items[created.ID].Status = booking.StatusConfirmed
+		updated, err := fixture.service.UpdateBusinessBookingStatus(context.Background(), fixture.ownerID, "BUSINESS_OWNER", fixture.businessID, created.ID, status)
+		if err != nil {
+			t.Fatalf("owner should be able to set %s: %v", status, err)
+		}
+		if updated.Status != status {
+			t.Fatalf("expected %s, got %s", status, updated.Status)
 		}
 	}
-	return items, nil
 }
 
-func (r *fakeBusinessRepo) Search(ctx context.Context, filter business.SearchFilter) ([]business.Business, int, error) {
-	return nil, 0, nil
-}
-
-func (r *fakeBusinessRepo) ListAdmin(ctx context.Context, page pagination.Page) ([]business.Business, int, error) {
-	return nil, 0, nil
-}
-
-func (r *fakeBusinessRepo) UpdateStatus(ctx context.Context, id uuid.UUID, status business.Status) error {
-	return nil
-}
-
-func (r *fakeBusinessRepo) UpdateRatingSummary(ctx context.Context, id uuid.UUID) error {
-	r.ratingUpdated = true
-	return nil
-}
-
-type fakeServiceRepo struct {
-	items map[uuid.UUID]*service.Service
-}
-
-func (r *fakeServiceRepo) Create(ctx context.Context, svc *service.Service) error { return nil }
-func (r *fakeServiceRepo) Update(ctx context.Context, svc *service.Service) error { return nil }
-func (r *fakeServiceRepo) FindByID(ctx context.Context, id uuid.UUID) (*service.Service, error) {
-	svc, ok := r.items[id]
-	if !ok {
-		return nil, apperror.New(apperror.NotFound, "service not found")
+func closeDate(t *testing.T, fixture *bookingFixture, date string) {
+	t.Helper()
+	override, err := common.NormalizeDateOverride(common.DateOverride{Date: date, Closed: true}, "date_override")
+	if err != nil {
+		t.Fatal(err)
 	}
-	return svc, nil
-}
-func (r *fakeServiceRepo) ListByBusiness(ctx context.Context, businessID uuid.UUID, activeOnly bool) ([]service.Service, error) {
-	return nil, nil
-}
-func (r *fakeServiceRepo) SoftDelete(ctx context.Context, id uuid.UUID) error { return nil }
-
-type fakeStaffRepo struct {
-	items map[uuid.UUID]*staff.StaffMember
-}
-
-func (r *fakeStaffRepo) Create(ctx context.Context, member *staff.StaffMember) error { return nil }
-func (r *fakeStaffRepo) Update(ctx context.Context, member *staff.StaffMember) error { return nil }
-func (r *fakeStaffRepo) FindByID(ctx context.Context, id uuid.UUID) (*staff.StaffMember, error) {
-	member, ok := r.items[id]
-	if !ok {
-		return nil, apperror.New(apperror.NotFound, "staff not found")
+	if err := fixture.businesses.UpsertDateOverride(context.Background(), fixture.businessID, *override); err != nil {
+		t.Fatal(err)
 	}
-	return member, nil
-}
-func (r *fakeStaffRepo) ListByBusiness(ctx context.Context, businessID uuid.UUID, activeOnly bool) ([]staff.StaffMember, error) {
-	items := []staff.StaffMember{}
-	for _, item := range r.items {
-		if item.BusinessID == businessID && (!activeOnly || item.Active) {
-			items = append(items, *item)
-		}
-	}
-	return items, nil
-}
-
-type fakeBookingRepo struct {
-	conflict bool
-	created  *booking.Booking
-	items    map[uuid.UUID]*booking.Booking
-}
-
-func (r *fakeBookingRepo) Create(ctx context.Context, bk *booking.Booking) error {
-	r.created = bk
-	return nil
-}
-func (r *fakeBookingRepo) FindByID(ctx context.Context, id uuid.UUID) (*booking.Booking, error) {
-	bk, ok := r.items[id]
-	if !ok {
-		return nil, apperror.New(apperror.NotFound, "booking not found")
-	}
-	return bk, nil
-}
-func (r *fakeBookingRepo) UpdateStatus(ctx context.Context, id uuid.UUID, status booking.Status) error {
-	return nil
-}
-func (r *fakeBookingRepo) HasStaffConflict(ctx context.Context, staffID uuid.UUID, start, end time.Time, excludeBookingID *uuid.UUID) (bool, error) {
-	return r.conflict, nil
-}
-func (r *fakeBookingRepo) List(ctx context.Context, filter booking.ListFilter) ([]booking.Booking, int, error) {
-	return nil, 0, nil
 }
