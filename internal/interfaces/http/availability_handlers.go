@@ -50,7 +50,7 @@ func (h handler) getAvailability(c *gin.Context) {
 }
 
 func (h handler) replaceAvailability(c *gin.Context) {
-	actorID, role, okActor := actor(c)
+	actingUser, role, okActor := auditActor(c)
 	if !okActor {
 		return
 	}
@@ -81,14 +81,14 @@ func (h handler) replaceAvailability(c *gin.Context) {
 	if req.BookingSettings != nil {
 		input.BookingSettings = *req.BookingSettings
 	} else {
-		current, err := h.services.Availability.Get(c.Request.Context(), actorID, role, businessID, nil, nil)
+		current, err := h.services.Availability.Get(c.Request.Context(), *actingUser.ID, role, businessID, nil, nil)
 		if err != nil {
 			fail(c, err)
 			return
 		}
 		input.BookingSettings = current.BookingSettings
 	}
-	availability, err := h.services.Availability.Replace(c.Request.Context(), actorID, role, businessID, input)
+	availability, err := h.services.Availability.Replace(c.Request.Context(), actingUser, role, businessID, input)
 	if err != nil {
 		fail(c, err)
 		return
@@ -106,7 +106,7 @@ type dateOverrideRequest struct {
 }
 
 func (h handler) setAvailabilityDate(c *gin.Context) {
-	actorID, role, okActor := actor(c)
+	actingUser, role, okActor := auditActor(c)
 	if !okActor {
 		return
 	}
@@ -118,7 +118,7 @@ func (h handler) setAvailabilityDate(c *gin.Context) {
 	if !bind(c, &req) {
 		return
 	}
-	override, err := h.services.Availability.SetDate(c.Request.Context(), actorID, role, businessID, c.Param("date"), common.DateOverride{
+	override, err := h.services.Availability.SetDate(c.Request.Context(), actingUser, role, businessID, c.Param("date"), common.DateOverride{
 		Closed:        req.Closed,
 		Mode:          req.Mode,
 		Periods:       req.Periods,
@@ -132,7 +132,7 @@ func (h handler) setAvailabilityDate(c *gin.Context) {
 }
 
 func (h handler) deleteAvailabilityDate(c *gin.Context) {
-	actorID, role, okActor := actor(c)
+	actingUser, role, okActor := auditActor(c)
 	if !okActor {
 		return
 	}
@@ -140,7 +140,7 @@ func (h handler) deleteAvailabilityDate(c *gin.Context) {
 	if !okParam {
 		return
 	}
-	if err := h.services.Availability.DeleteDate(c.Request.Context(), actorID, role, businessID, c.Param("date")); err != nil {
+	if err := h.services.Availability.DeleteDate(c.Request.Context(), actingUser, role, businessID, c.Param("date")); err != nil {
 		fail(c, err)
 		return
 	}

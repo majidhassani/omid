@@ -14,6 +14,7 @@ import (
 	"github.com/majid/omid-booking/internal/domain/notification"
 	"github.com/majid/omid-booking/internal/domain/service"
 	"github.com/majid/omid-booking/internal/domain/sms"
+	"github.com/majid/omid-booking/internal/shared/clock"
 )
 
 // Notifier records in-app notifications and queues outbound SMS. Every SMS is
@@ -23,14 +24,14 @@ type Notifier struct {
 	notifications notification.Repository
 	sms           sms.Repository
 	maxAttempts   int
-	now           func() time.Time
+	now           clock.Clock
 }
 
 func NewNotifier(notifications notification.Repository, outbox sms.Repository, maxAttempts int) *Notifier {
 	if maxAttempts <= 0 {
 		maxAttempts = 5
 	}
-	return &Notifier{notifications: notifications, sms: outbox, maxAttempts: maxAttempts, now: time.Now}
+	return &Notifier{notifications: notifications, sms: outbox, maxAttempts: maxAttempts, now: clock.System}
 }
 
 // BookingEvent carries everything the messages need without another lookup.
@@ -66,7 +67,7 @@ func (n *Notifier) BookingCreated(ctx context.Context, event BookingEvent) {
 				"service_id": event.Service.ID.String(),
 				"status":     string(bk.Status),
 			},
-			CreatedAt: n.now().UTC(),
+			CreatedAt: n.now.UTC(),
 		}
 		_ = n.notifications.Create(ctx, item)
 	}
@@ -80,7 +81,7 @@ func (n *Notifier) BookingCreated(ctx context.Context, event BookingEvent) {
 		Body:           fmt.Sprintf("رزرو جدید %s برای %s در %s", event.Service.Name, bk.CustomerName, when),
 		BusinessID:     &event.Business.ID,
 		BookingID:      &bk.ID,
-		ScheduledAt:    n.now().UTC(),
+		ScheduledAt:    n.now.UTC(),
 	})
 
 	// The customer is told straight away that the appointment is final.
@@ -91,12 +92,12 @@ func (n *Notifier) BookingCreated(ctx context.Context, event BookingEvent) {
 			event.Business.Name, event.Service.Name, when),
 		BusinessID:  &event.Business.ID,
 		BookingID:   &bk.ID,
-		ScheduledAt: n.now().UTC(),
+		ScheduledAt: n.now.UTC(),
 	})
 
 	if minutes := event.BookingSettings.ReminderMinutesBefore; minutes > 0 {
 		remindAt := bk.StartTime.Add(-time.Duration(minutes) * time.Minute)
-		if remindAt.After(n.now()) {
+		if remindAt.After(n.now.Now()) {
 			n.enqueue(ctx, sms.Message{
 				RecipientPhone: bk.CustomerPhone,
 				Template:       sms.TemplateBookingReminder,
@@ -126,7 +127,7 @@ func (n *Notifier) BookingStatusChanged(ctx context.Context, bk *booking.Booking
 				Body:           "نوبت شما لغو شد. برای هماهنگی مجدد با ما تماس بگیرید.",
 				BusinessID:     &bk.BusinessID,
 				BookingID:      &bk.ID,
-				ScheduledAt:    n.now().UTC(),
+				ScheduledAt:    n.now.UTC(),
 			})
 		}
 	case booking.StatusCompleted, booking.StatusNoShow:
@@ -144,7 +145,7 @@ func (n *Notifier) OTP(ctx context.Context, phone, code string, expiresAt time.T
 		RecipientPhone: phone,
 		Template:       sms.TemplateOTP,
 		Body:           fmt.Sprintf("کد ورود هورا: %s", code),
-		ScheduledAt:    n.now().UTC(),
+		ScheduledAt:    n.now.UTC(),
 		MaxAttempts:    3,
 	})
 }
@@ -153,7 +154,7 @@ func (n *Notifier) enqueue(ctx context.Context, message sms.Message) {
 	if message.RecipientPhone == "" {
 		return
 	}
-	now := n.now().UTC()
+	now := n.now.UTC()
 	message.ID = uuid.New()
 	message.Status = sms.StatusPending
 	if message.MaxAttempts <= 0 {

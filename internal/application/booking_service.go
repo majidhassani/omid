@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/majid/omid-booking/internal/domain/audit"
 	"github.com/majid/omid-booking/internal/domain/booking"
 	"github.com/majid/omid-booking/internal/domain/business"
 	"github.com/majid/omid-booking/internal/domain/common"
@@ -15,6 +16,7 @@ import (
 	"github.com/majid/omid-booking/internal/domain/staff"
 	"github.com/majid/omid-booking/internal/domain/user"
 	"github.com/majid/omid-booking/internal/shared/apperror"
+	"github.com/majid/omid-booking/internal/shared/clock"
 	"github.com/majid/omid-booking/internal/shared/pagination"
 	phoneutil "github.com/majid/omid-booking/internal/shared/phone"
 )
@@ -27,13 +29,23 @@ type BookingService struct {
 	users        user.Repository
 	availability *AvailabilityService
 	notifier     *Notifier
-	now          func() time.Time
+	// entitlements gates public bookings on commercial access. Manual owner
+	// bookings are deliberately not gated: the owner is already paying for the
+	// dashboard they took the call in.
+	entitlements Entitlements
+	audit        *AuditService
+	now          clock.Clock
 }
 
 type BookingDependencies struct {
 	Users        user.Repository
 	Availability *AvailabilityService
 	Notifier     *Notifier
+	Entitlements Entitlements
+	Audit        *AuditService
+	// Now pins the time source. It is left unset in production, where the
+	// wall clock is what every policy is measured against.
+	Now clock.Clock
 }
 
 type CreateBookingInput struct {
@@ -48,22 +60,28 @@ type CreateBookingInput struct {
 }
 
 func NewBookingService(businesses business.Repository, services service.Repository, staffRepo staff.Repository, bookings booking.Repository, dependencies ...BookingDependencies) *BookingService {
-	s := &BookingService{businesses: businesses, services: services, staff: staffRepo, bookings: bookings, now: time.Now}
+	s := &BookingService{businesses: businesses, services: services, staff: staffRepo, bookings: bookings, now: clock.System}
 	if len(dependencies) > 0 {
 		s.users = dependencies[0].Users
 		s.availability = dependencies[0].Availability
 		s.notifier = dependencies[0].Notifier
+		s.entitlements = dependencies[0].Entitlements
+		s.audit = dependencies[0].Audit
+		s.now = dependencies[0].Now.Or(clock.System)
 	}
 	if s.availability == nil {
 		s.availability = NewAvailabilityService(businesses, services, staffRepo, bookings)
 	}
-	s.availability.now = func() time.Time { return s.now() }
+	s.availability.now = s.now
 	return s
 }
 
 // CreateBooking books on behalf of a signed-in customer.
 func (s *BookingService) CreateBooking(ctx context.Context, customerID uuid.UUID, input CreateBookingInput) (*booking.Booking, error) {
-	return s.create(ctx, bookingRequest{CustomerID: &customerID, Source: booking.SourceCustomer, Input: input})
+	return s.create(ctx, bookingRequest{
+		CustomerID: &customerID, Source: booking.SourceCustomer,
+		Actor: UserActor(customerID, user.RoleCustomer, ""), Input: input,
+	})
 }
 
 // CreateGuestBooking books from the public page. It is confirmed immediately;
@@ -81,13 +99,20 @@ func (s *BookingService) CreateGuestBooking(ctx context.Context, input CreateBoo
 	if err != nil {
 		return nil, err
 	}
-	return s.create(ctx, bookingRequest{Source: booking.SourceOnline, TrackingToken: token, Input: input})
+	return s.create(ctx, bookingRequest{
+		Source: booking.SourceOnline, TrackingToken: token,
+		Actor: Actor{Role: "PUBLIC"}, Input: input,
+	})
 }
 
 // CreateManualBooking records an appointment the owner took by phone or in
 // person. It skips the online acceptance window but still respects the
 // schedule, blocked times, and existing bookings.
-func (s *BookingService) CreateManualBooking(ctx context.Context, actorID uuid.UUID, actorRole user.Role, businessID uuid.UUID, input CreateBookingInput) (*booking.Booking, bool, error) {
+func (s *BookingService) CreateManualBooking(ctx context.Context, actor Actor, actorRole user.Role, businessID uuid.UUID, input CreateBookingInput) (*booking.Booking, bool, error) {
+	actorID := uuid.Nil
+	if actor.ID != nil {
+		actorID = *actor.ID
+	}
 	b, err := s.businesses.FindByID(ctx, businessID)
 	if err != nil {
 		return nil, false, err
@@ -115,7 +140,9 @@ func (s *BookingService) CreateManualBooking(ctx context.Context, actorID uuid.U
 		return nil, false, apperror.NewField("customer_name", "customer_name is required")
 	}
 	input.BusinessID = businessID
-	created, err := s.create(ctx, bookingRequest{Source: booking.SourceManual, IdempotencyKey: key, Input: input})
+	created, err := s.create(ctx, bookingRequest{
+		Source: booking.SourceManual, IdempotencyKey: key, Actor: actor, Input: input,
+	})
 	if err != nil {
 		return nil, false, err
 	}
@@ -127,6 +154,7 @@ type bookingRequest struct {
 	Source         booking.Source
 	TrackingToken  string
 	IdempotencyKey string
+	Actor          Actor
 	Input          CreateBookingInput
 }
 
@@ -154,7 +182,12 @@ func (s *BookingService) create(ctx context.Context, request bookingRequest) (*b
 		if err := b.Bookable(); err != nil {
 			return nil, err
 		}
-		if reopensAt := availability.OnlineBookingReopensAt(s.now(), loc); reopensAt != nil {
+		if s.entitlements != nil {
+			if err := s.entitlements.RequireActive(ctx, b.ID); err != nil {
+				return nil, err
+			}
+		}
+		if reopensAt := availability.OnlineBookingReopensAt(s.now.Now(), loc); reopensAt != nil {
 			return nil, apperror.NewDetailed(apperror.Conflict, "ONLINE_BOOKING_CLOSED", "online booking is closed", map[string]any{
 				"reopens_at": reopensAt.In(loc).Format(time.RFC3339),
 			})
@@ -176,25 +209,36 @@ func (s *BookingService) create(ctx context.Context, request bookingRequest) (*b
 		return nil, err
 	}
 
+	now := s.now.UTC()
 	var newBooking *booking.Booking
 	switch request.Source {
 	case booking.SourceOnline:
 		newBooking, err = booking.NewGuest(input.BusinessID, input.ServiceID, staffID, start, svc.DurationMinutes,
-			input.CustomerName, input.CustomerPhone, input.Notes, request.TrackingToken)
+			input.CustomerName, input.CustomerPhone, input.Notes, request.TrackingToken, now)
 	case booking.SourceManual:
 		newBooking, err = booking.NewManual(input.BusinessID, input.ServiceID, staffID, start, svc.DurationMinutes,
-			input.CustomerName, input.CustomerPhone, input.Notes, request.IdempotencyKey)
+			input.CustomerName, input.CustomerPhone, input.Notes, request.IdempotencyKey, now)
 	default:
-		newBooking, err = booking.New(request.CustomerID, input.BusinessID, input.ServiceID, staffID, start, svc.DurationMinutes, input.Notes)
+		newBooking, err = booking.New(request.CustomerID, input.BusinessID, input.ServiceID, staffID, start, svc.DurationMinutes, input.Notes, now)
 	}
 	if err != nil {
 		return nil, err
 	}
-	if err := s.bookings.Create(ctx, newBooking); err != nil {
+	// The gap travels with the write so the database enforces it inside the
+	// same transaction; the pre-check above only produces a friendlier error.
+	guard := booking.Guard{GapMinutes: availability.BookingSettings.AppointmentGapMinutes}
+	if err := s.bookings.Create(ctx, newBooking, guard); err != nil {
 		return nil, err
 	}
 	newBooking.Service = &booking.Reference{ID: svc.ID, Name: svc.Name}
 	s.notifyBookingCreated(ctx, b, svc, newBooking, availability.BookingSettings)
+	s.audit.Record(ctx, request.Actor, audit.ActionBookingCreated, audit.EntityBooking,
+		&newBooking.ID, &b.ID, map[string]any{
+			"source":     string(newBooking.Source),
+			"status":     string(newBooking.Status),
+			"start_time": newBooking.StartTime.Format(time.RFC3339),
+			"service_id": svc.ID.String(),
+		})
 	return newBooking, nil
 }
 
@@ -207,7 +251,7 @@ func (s *BookingService) resolveSlot(ctx context.Context, b *business.Business, 
 	}
 	settings := availability.BookingSettings
 	gap := time.Duration(settings.AppointmentGapMinutes) * time.Minute
-	now := s.now()
+	now := s.now.Now()
 
 	// Notice and horizon are customer-facing policies. The owner taking a
 	// booking by phone is not bound by them.
@@ -322,12 +366,18 @@ func (s *BookingService) GetGuestBooking(ctx context.Context, bookingID uuid.UUI
 	return bk, nil
 }
 
+// CancelGuestBooking lets the customer cancel from the tracking link. The
+// owner's configured deadline is enforced here: hiding the button in the
+// frontend is not enough, because the request can be made directly.
 func (s *BookingService) CancelGuestBooking(ctx context.Context, bookingID uuid.UUID, token string) (*booking.Booking, error) {
 	bk, err := s.GetGuestBooking(ctx, bookingID, token)
 	if err != nil {
 		return nil, err
 	}
-	if err := bk.Cancel(booking.StatusCancelledByCustomer); err != nil {
+	if err := s.assertCancellableByCustomer(ctx, bk); err != nil {
+		return nil, err
+	}
+	if err := bk.Cancel(booking.StatusCancelledByCustomer, s.now.UTC()); err != nil {
 		return nil, err
 	}
 	if err := s.bookings.UpdateStatus(ctx, bk.ID, bk.Status); err != nil {
@@ -367,7 +417,14 @@ func (s *BookingService) CancelBooking(ctx context.Context, actorID uuid.UUID, a
 	if !allowed {
 		return nil, apperror.New(apperror.Forbidden, "not allowed to cancel this booking")
 	}
-	if err := bk.Cancel(cancelStatus); err != nil {
+	// The deadline is a customer-facing policy. The owner and an admin can
+	// always cancel, which is what CANCELLED_BY_BUSINESS means.
+	if cancelStatus == booking.StatusCancelledByCustomer {
+		if err := s.assertCancellableByCustomer(ctx, bk); err != nil {
+			return nil, err
+		}
+	}
+	if err := bk.Cancel(cancelStatus, s.now.UTC()); err != nil {
 		return nil, err
 	}
 	if err := s.bookings.UpdateStatus(ctx, bk.ID, bk.Status); err != nil {
@@ -379,7 +436,11 @@ func (s *BookingService) CancelBooking(ctx context.Context, actorID uuid.UUID, a
 
 // UpdateBusinessBookingStatus lets the owner complete, cancel, or mark a
 // no-show. Bookings arrive already confirmed, so there is no approval step.
-func (s *BookingService) UpdateBusinessBookingStatus(ctx context.Context, actorID uuid.UUID, actorRole user.Role, businessID, bookingID uuid.UUID, status booking.Status) (*booking.Booking, error) {
+func (s *BookingService) UpdateBusinessBookingStatus(ctx context.Context, actor Actor, actorRole user.Role, businessID, bookingID uuid.UUID, status booking.Status) (*booking.Booking, error) {
+	actorID := uuid.Nil
+	if actor.ID != nil {
+		actorID = *actor.ID
+	}
 	b, err := s.businesses.FindByID(ctx, businessID)
 	if err != nil {
 		return nil, err
@@ -405,9 +466,37 @@ func (s *BookingService) UpdateBusinessBookingStatus(ctx context.Context, actorI
 		return nil, err
 	}
 	bk.Status = status
-	bk.UpdatedAt = s.now().UTC()
+	bk.UpdatedAt = s.now.UTC()
 	s.notifyStatusChange(ctx, bk)
+	s.audit.Record(ctx, actor, audit.ActionBookingStatusChanged, audit.EntityBooking,
+		&bk.ID, &businessID, map[string]any{"status": string(status)})
 	return bk, nil
+}
+
+// assertCancellableByCustomer enforces the owner's cancellation deadline. A
+// deadline of zero means the customer may cancel right up to the appointment.
+func (s *BookingService) assertCancellableByCustomer(ctx context.Context, bk *booking.Booking) error {
+	b, err := s.businesses.FindByID(ctx, bk.BusinessID)
+	if err != nil {
+		return err
+	}
+	hours := b.BookingSettings.CancellationDeadlineHours
+	if hours <= 0 {
+		return nil
+	}
+	deadline := bk.StartTime.Add(-time.Duration(hours) * time.Hour)
+	if !s.now.UTC().Before(deadline) {
+		loc, locErr := b.Location()
+		if locErr != nil {
+			loc = time.UTC
+		}
+		return apperror.NewDetailed(apperror.Forbidden, "CANCELLATION_DEADLINE_PASSED",
+			"the cancellation window for this appointment has closed", map[string]any{
+				"cancellation_deadline_hours": hours,
+				"deadline":                    deadline.In(loc).Format(time.RFC3339),
+			})
+	}
+	return nil
 }
 
 func (s *BookingService) notifyStatusChange(ctx context.Context, bk *booking.Booking) {

@@ -77,8 +77,12 @@ type BookingSettings struct {
 	AppointmentGapMinutes int `json:"appointment_gap_minutes"`
 	// ReminderMinutesBefore schedules a reminder that many minutes before the
 	// appointment. Zero disables reminders.
-	ReminderMinutesBefore int                `json:"reminder_minutes_before"`
-	OnlineBookingHours    OnlineBookingHours `json:"online_booking_hours"`
+	ReminderMinutesBefore int `json:"reminder_minutes_before"`
+	// CancellationDeadlineHours is how long before an appointment a customer
+	// may still cancel it themselves. Zero means they always can; the owner can
+	// cancel at any time regardless.
+	CancellationDeadlineHours int                `json:"cancellation_deadline_hours"`
+	OnlineBookingHours        OnlineBookingHours `json:"online_booking_hours"`
 }
 
 // Availability is the single source of truth for when a business can be booked.
@@ -108,7 +112,9 @@ const (
 	maxMinNoticeMinutes      = 60 * 24 * 30
 	maxBookingHorizonDays    = 730
 	maxAppointmentGapMinutes = 8 * 60
-	minutesPerDay            = 24 * 60
+	// A deadline longer than a month would outlive most booking horizons.
+	maxCancellationDeadlineHours = 24 * 30
+	minutesPerDay                = 24 * 60
 )
 
 // DefaultBookingSettings matches the behaviour of a business that never
@@ -304,6 +310,10 @@ func NormalizeBookingSettings(settings BookingSettings, prefix string) (BookingS
 	if settings.ReminderMinutesBefore < 0 || settings.ReminderMinutesBefore > maxMinNoticeMinutes {
 		return settings, apperror.NewField(prefix+".reminder_minutes_before",
 			fmt.Sprintf("reminder_minutes_before must be between 0 and %d", maxMinNoticeMinutes))
+	}
+	if settings.CancellationDeadlineHours < 0 || settings.CancellationDeadlineHours > maxCancellationDeadlineHours {
+		return settings, apperror.NewField(prefix+".cancellation_deadline_hours",
+			fmt.Sprintf("cancellation_deadline_hours must be between 0 and %d", maxCancellationDeadlineHours))
 	}
 	hours, err := NormalizeOnlineBookingHours(settings.OnlineBookingHours, prefix+".online_booking_hours")
 	if err != nil {

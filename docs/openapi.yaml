@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: Omid Local Service Booking API
-  version: 3.0.0
+  version: 4.0.0
   description: >-
     REST API for Hora.
 
@@ -20,6 +20,20 @@ info:
     purpose; only a hash is stored. In development the generated code is
     returned as `data.debug_code` when `OTP_EXPOSE_CODE` is on. It is never
     returned in production.
+
+
+    Publishing a page and taking public bookings both require an active
+    subscription; without one they fail with `SUBSCRIPTION_REQUIRED`.
+
+
+    Every admin listing takes the same shape: `q` for free text, typed filters,
+    `sort` as `column:direction`, and `page`/`per_page`.
+
+
+    The two webhook endpoints — `/api/v1/sms/webhook` and
+    `/api/v1/payments/webhook` — are called by providers rather than by a
+    client. They carry no bearer token and authenticate the request themselves,
+    and applying a notification is idempotent.
 servers:
   - url: http://localhost:8080
 security:
@@ -299,7 +313,10 @@ paths:
       summary: Publish the public page
       description: >-
         Owner-controlled and separate from the admin review status. The page
-        only becomes bookable once it is both published and approved.
+        only becomes bookable once it is published, approved, and covered by an
+        active subscription. Publishing needs that subscription; unpublishing
+        never does, so a business whose term lapsed can still take its page
+        down.
       parameters:
         - $ref: "#/components/parameters/BusinessID"
       responses:
@@ -309,7 +326,18 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/BusinessEnvelope" }
         "401": { $ref: "#/components/responses/Unauthorized" }
-        "403": { $ref: "#/components/responses/Forbidden" }
+        "403":
+          description: >-
+            Not the owner of this business, or the business has no active
+            subscription (SUBSCRIPTION_REQUIRED).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+              example:
+                success: false
+                message: an active subscription is required for this business
+                errors:
+                  - { code: SUBSCRIPTION_REQUIRED, message: an active subscription is required for this business }
         "404": { $ref: "#/components/responses/NotFound" }
   /api/v1/businesses/{business_id}/unpublish:
     post:
@@ -578,6 +606,14 @@ paths:
         approved by an admin. booking_acceptance reports whether new online
         requests are being taken right now.
       parameters:
+        - name: preview_token
+          in: query
+          description: >-
+            A token from POST /api/v1/businesses/{business_id}/preview-token.
+            It makes the page render before it is published or approved, marks
+            the response with preview=true, and reports booking as closed.
+            Public booking itself is unaffected by it.
+          schema: { type: string }
         - name: slug
           in: path
           required: true
@@ -773,6 +809,7 @@ paths:
       tags: [Services]
       security: []
       summary: List active services for a business
+      description: Ordered by the owner's sort_order, with the name breaking ties.
       responses:
         "200":
           description: Services
@@ -948,11 +985,17 @@ paths:
                   end_time: "2026-07-20T07:30:00Z"
         "403":
           description: >-
-            The page is not published (BUSINESS_NOT_PUBLISHED) or not approved
-            (BUSINESS_NOT_APPROVED).
+            The page is not published (BUSINESS_NOT_PUBLISHED), not approved
+            (BUSINESS_NOT_APPROVED), or has no active subscription
+            (SUBSCRIPTION_REQUIRED).
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+              example:
+                success: false
+                message: an active subscription is required for this business
+                errors:
+                  - { code: SUBSCRIPTION_REQUIRED, message: an active subscription is required for this business }
         "409":
           description: >-
             The slot was taken between display and submission
@@ -994,12 +1037,31 @@ paths:
       tags: [Bookings]
       security: []
       summary: Cancel a guest booking using its tracking token
+      description: >-
+        The owner's cancellation deadline is enforced here, not only in the
+        frontend: once booking_settings.cancellation_deadline_hours has passed
+        the request is refused with CANCELLATION_DEADLINE_PASSED. A deadline of
+        zero lets the customer cancel right up to the appointment, and the owner
+        can cancel at any time through the business endpoint.
       parameters:
         - $ref: "#/components/parameters/BookingID"
         - $ref: "#/components/parameters/TrackingToken"
       responses:
         "200": { description: Booking cancelled by customer }
-        "403": { description: Invalid tracking token }
+        "403":
+          description: Invalid tracking token, or the cancellation window has closed.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+              example:
+                success: false
+                message: the cancellation window for this appointment has closed
+                errors:
+                  - code: CANCELLATION_DEADLINE_PASSED
+                    message: the cancellation window for this appointment has closed
+                    cancellation_deadline_hours: 24
+                    deadline: "2026-08-04T10:00:00+03:30"
+        "429": { $ref: "#/components/responses/RateLimited" }
   /api/v1/bookings:
     post:
       tags: [Bookings]
@@ -1225,22 +1287,65 @@ paths:
     get:
       tags: [Admin]
       summary: Admin list users
+      description: >-
+        Requires ADMIN. q matches the username, full name, or phone. sort
+        accepts created_at, username, full_name, and role.
       parameters:
         - name: role
           in: query
           schema: { type: string, enum: [CUSTOMER, BUSINESS_OWNER, STAFF, ADMIN] }
+        - name: q
+          in: query
+          description: Free-text search.
+          schema: { type: string }
+        - name: sort
+          in: query
+          description: >-
+            "column:direction", for example "created_at:desc". An unknown value
+            falls back to the listing's default rather than failing the request.
+          schema: { type: string }
         - $ref: "#/components/parameters/Page"
         - $ref: "#/components/parameters/PerPage"
       responses:
         "200":
           description: Users
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
   /api/v1/admin/businesses:
     get:
       tags: [Admin]
       summary: Admin list businesses
+      description: >-
+        Requires ADMIN. q matches the name, slug, or phone. sort accepts
+        created_at, name, slug, status, and rating.
+      parameters:
+        - name: status
+          in: query
+          schema: { type: string, enum: [PENDING, ACTIVE, INACTIVE] }
+        - name: published
+          in: query
+          schema: { type: boolean }
+        - name: category
+          in: query
+          schema: { type: string }
+        - name: q
+          in: query
+          description: Free-text search.
+          schema: { type: string }
+        - name: sort
+          in: query
+          description: >-
+            "column:direction", for example "created_at:desc". An unknown value
+            falls back to the listing's default rather than failing the request.
+          schema: { type: string }
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PerPage"
       responses:
         "200":
           description: Businesses
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "422": { $ref: "#/components/responses/ValidationError" }
   /api/v1/admin/businesses/{business_id}/status:
     patch:
       tags: [Admin]
@@ -1260,19 +1365,76 @@ paths:
     get:
       tags: [Admin]
       summary: Admin list bookings
+      description: >-
+        Requires ADMIN. q matches the customer name or phone. sort accepts
+        start_time, created_at, status, and customer_name.
       parameters:
         - $ref: "#/components/parameters/From"
         - $ref: "#/components/parameters/To"
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum: [PENDING, CONFIRMED, COMPLETED, CANCELLED_BY_CUSTOMER, CANCELLED_BY_BUSINESS, NO_SHOW]
+        - name: source
+          in: query
+          schema: { type: string, enum: [ONLINE, CUSTOMER, MANUAL] }
+        - name: business_id
+          in: query
+          schema: { type: string, format: uuid }
+        - name: q
+          in: query
+          description: Free-text search.
+          schema: { type: string }
+        - name: sort
+          in: query
+          description: >-
+            "column:direction", for example "created_at:desc". An unknown value
+            falls back to the listing's default rather than failing the request.
+          schema: { type: string }
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PerPage"
       responses:
         "200":
           description: Bookings
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "422": { $ref: "#/components/responses/ValidationError" }
   /api/v1/admin/reviews:
     get:
       tags: [Admin]
       summary: Admin list reviews
+      description: >-
+        Requires ADMIN. q matches the review comment. sort accepts created_at,
+        rating, and status.
+      parameters:
+        - name: status
+          in: query
+          schema: { type: string, enum: [VISIBLE, HIDDEN] }
+        - name: min_rating
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 5 }
+        - name: business_id
+          in: query
+          schema: { type: string, format: uuid }
+        - name: q
+          in: query
+          description: Free-text search.
+          schema: { type: string }
+        - name: sort
+          in: query
+          description: >-
+            "column:direction", for example "created_at:desc". An unknown value
+            falls back to the listing's default rather than failing the request.
+          schema: { type: string }
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PerPage"
       responses:
         "200":
           description: Reviews
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "422": { $ref: "#/components/responses/ValidationError" }
   /api/v1/admin/reviews/{review_id}/status:
     patch:
       tags: [Admin]
@@ -1291,6 +1453,791 @@ paths:
       responses:
         "200":
           description: Review status updated
+  /api/v1/plans:
+    get:
+      tags: [Billing]
+      summary: List the subscription plans on sale
+      security: []
+      description: >-
+        Public price list. Price, currency, and term are server owned: checkout
+        copies them from these records, so nothing a client sends decides what
+        it is charged. Retired plans are not listed.
+      responses:
+        "200":
+          description: The plans currently on sale.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: "#/components/schemas/Plan" }
+              example:
+                success: true
+                message: plans
+                data:
+                  - id: 60000000-0000-0000-0000-000000000002
+                    code: QUARTERLY
+                    name: اشتراک سه‌ماهه
+                    description: دسترسی کامل به صفحه عمومی و رزرو آنلاین برای ۹۰ روز
+                    price_rials: 13500000
+                    currency: IRR
+                    duration_days: 90
+                    active: true
+                    sort_order: 2
+  /api/v1/payments/checkout:
+    post:
+      tags: [Billing]
+      summary: Start a checkout for a subscription plan
+      description: >-
+        Requires BUSINESS_OWNER or ADMIN, and the business must belong to the
+        caller. The amount is read from the named plan; the request cannot set
+        it. Repeating the request with the same Idempotency-Key returns the
+        checkout that was already started instead of charging twice, and the
+        reply is then HTTP 200 with replayed=true.
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CheckoutRequest" }
+            example:
+              business_id: 10000000-0000-0000-0000-000000000001
+              plan_code: QUARTERLY
+      responses:
+        "201":
+          description: Checkout started. Send the customer to redirect_url.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/CheckoutResult" }
+              example:
+                success: true
+                message: checkout started
+                data:
+                  payment:
+                    id: b06ae293-7925-4399-924c-55d2a210c557
+                    business_id: 10000000-0000-0000-0000-000000000001
+                    plan_code: QUARTERLY
+                    amount_rials: 13500000
+                    currency: IRR
+                    status: PENDING
+                    provider: zarinpal
+                    provider_reference: A0000000000000000000000000000wwl3f8n
+                    created_at: "2026-08-04T09:00:00Z"
+                  redirect_url: "https://payment.zarinpal.com/pg/StartPay/A0000000000000000000000000000wwl3f8n"
+                  replayed: false
+        "200":
+          description: The same Idempotency-Key had already started this checkout.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/CheckoutResult" }
+              example:
+                success: true
+                message: checkout already started
+                data: { replayed: true }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404":
+          description: The plan is not on sale.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+              example:
+                success: false
+                message: this plan is not available
+                errors:
+                  - { code: PLAN_NOT_AVAILABLE, message: this plan is not available }
+        "409":
+          description: A different checkout is already using this Idempotency-Key.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+              example:
+                success: false
+                message: a different checkout is already using this idempotency key
+                errors:
+                  - { code: IDEMPOTENCY_KEY_IN_USE, message: a different checkout is already using this idempotency key }
+        "422": { $ref: "#/components/responses/ValidationError" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "503":
+          description: No payment gateway is configured.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+              example:
+                success: false
+                message: no payment gateway is configured
+                errors:
+                  - { code: PAYMENT_NOT_CONFIGURED, message: no payment gateway is configured }
+  /api/v1/payments/{payment_id}:
+    get:
+      tags: [Billing]
+      summary: Read one payment
+      description: Readable only by the owner of the payment's business, or by an admin.
+      parameters:
+        - name: payment_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: The payment.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/Payment" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /api/v1/payments/webhook:
+    post:
+      tags: [Billing]
+      summary: Gateway payment notification
+      security: []
+      description: >-
+        Called by the payment gateway, not by a client, so it carries no bearer
+        token and the gateway adapter authenticates the request itself: an
+        HMAC-SHA256 of the raw body in X-Signature, or the shared secret in the
+        token query parameter for gateways that cannot sign. Both are configured
+        through PAYMENT_WEBHOOK_SECRET, and the endpoint stays closed until one
+        is set.
+
+
+        Settling is idempotent. The payment leaves PENDING only once, and a
+        subscription carries a unique payment id, so a replayed success reports
+        the subscription the first delivery granted and returns applied=false.
+        A notification whose amount disagrees with what was charged is refused.
+
+
+        GET is accepted as well, because some gateways return the customer over
+        a redirect rather than a server-to-server call.
+      parameters:
+        - name: token
+          in: query
+          description: Shared secret, for gateways that do not sign their notifications.
+          schema: { type: string }
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { type: object, description: The gateway's own payload shape. }
+            example: { Authority: A0000000000000000000000000000wwl3f8n, Status: OK, amount: 13500000 }
+          application/x-www-form-urlencoded:
+            schema: { type: object }
+      responses:
+        "200":
+          description: The notification was verified and applied.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/WebhookResult" }
+              example:
+                success: true
+                message: payment notification handled
+                data:
+                  payment_id: b06ae293-7925-4399-924c-55d2a210c557
+                  status: SUCCEEDED
+                  applied: true
+                  subscription:
+                    id: 501e817a-dab7-47d0-9653-81bdd0da5e9d
+                    business_id: 10000000-0000-0000-0000-000000000001
+                    status: ACTIVE
+                    source: payment
+                    starts_at: "2026-08-04T09:00:00Z"
+                    ends_at: "2026-11-02T09:00:00Z"
+        "401":
+          description: The notification could not be verified.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+              example:
+                success: false
+                message: the payment notification could not be verified
+                errors:
+                  - { code: PAYMENT_WEBHOOK_INVALID, message: the payment notification could not be verified }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: The notified amount does not match the amount charged.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+              example:
+                success: false
+                message: the notified amount does not match the amount charged
+                errors:
+                  - code: PAYMENT_AMOUNT_MISMATCH
+                    message: the notified amount does not match the amount charged
+                    expected_amount_rials: 13500000
+                    notified_amount_rials: 1000
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "503":
+          description: No payment gateway is configured.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+    get:
+      tags: [Billing]
+      summary: Gateway payment return (redirect flow)
+      security: []
+      description: Same handling as POST, for gateways that return the customer over a redirect.
+      parameters:
+        - name: token
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: The notification was verified and applied.
+        "401":
+          description: The notification could not be verified.
+  /api/v1/businesses/{business_id}/subscription:
+    get:
+      tags: [Billing]
+      summary: Read a business subscription
+      description: >-
+        Requires BUSINESS_OWNER or ADMIN. Reports the term covering right now
+        plus the history behind it.
+      parameters:
+        - $ref: "#/components/parameters/BusinessID"
+      responses:
+        "200":
+          description: The subscription state of this business.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/SubscriptionView" }
+              example:
+                success: true
+                message: subscription
+                data:
+                  entitlement:
+                    active: true
+                    expires_at: "2026-11-02T12:30:00+03:30"
+                    subscription:
+                      id: 501e817a-dab7-47d0-9653-81bdd0da5e9d
+                      business_id: 10000000-0000-0000-0000-000000000001
+                      plan_code: QUARTERLY
+                      status: ACTIVE
+                      source: payment
+                      starts_at: "2026-08-04T12:30:00+03:30"
+                      ends_at: "2026-11-02T12:30:00+03:30"
+                  history: []
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /api/v1/promo-codes/redeem:
+    post:
+      tags: [Billing]
+      summary: Redeem a promo or activation code
+      description: >-
+        Requires BUSINESS_OWNER or ADMIN, and the business must belong to the
+        caller. Every limit the code carries — expiry window, overall usage cap,
+        per-user cap, and per-business cap — is checked and claimed in one
+        transaction, so two concurrent redemptions of the last remaining use
+        cannot both succeed. A redemption extends an existing term rather than
+        replacing it.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RedeemPromoRequest" }
+            example:
+              business_id: 10000000-0000-0000-0000-000000000001
+              code: WELCOME90
+      responses:
+        "201":
+          description: The code was redeemed and a subscription granted.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          code: { type: string }
+                          subscription: { $ref: "#/components/schemas/Subscription" }
+              example:
+                success: true
+                message: promo code redeemed
+                data:
+                  code: WELCOME90
+                  subscription:
+                    id: 8f0f2a5c-1c8d-4a44-9f3f-2a5f0f2a5c1c
+                    business_id: 10000000-0000-0000-0000-000000000001
+                    status: ACTIVE
+                    source: promo
+                    starts_at: "2026-08-04T09:00:00Z"
+                    ends_at: "2026-11-02T09:00:00Z"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: The code has expired, is used up, or was already redeemed here.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+              example:
+                success: false
+                message: this business has already used this code
+                errors:
+                  - { code: PROMO_ALREADY_REDEEMED, message: this business has already used this code }
+        "404":
+          description: The code does not exist.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+              example:
+                success: false
+                message: this code does not exist
+                errors:
+                  - { code: PROMO_NOT_FOUND, message: this code does not exist }
+        "422": { $ref: "#/components/responses/ValidationError" }
+  /api/v1/admin/businesses/{business_id}/subscriptions/grant:
+    post:
+      tags: [Admin, Billing]
+      summary: Grant a business free access
+      description: >-
+        Requires ADMIN. Grants a term without a payment, either for the length
+        of a named plan or for an explicit number of days, which is how a fixed
+        90 day trial is issued. The grant is recorded in the audit trail with
+        the admin who made it and the reason given. It extends any term the
+        business already holds rather than replacing it.
+      parameters:
+        - $ref: "#/components/parameters/BusinessID"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/GrantSubscriptionRequest" }
+            example:
+              duration_days: 90
+              reason: دوره آزمایشی سه‌ماهه
+      responses:
+        "201":
+          description: The granted subscription.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/Subscription" }
+              example:
+                success: true
+                message: subscription granted
+                data:
+                  id: 3c2a1b09-7d6e-4f5a-8b9c-0d1e2f3a4b5c
+                  business_id: 10000000-0000-0000-0000-000000000001
+                  status: ACTIVE
+                  source: admin
+                  granted_by: 00000000-0000-0000-0000-000000000001
+                  starts_at: "2026-08-04T09:00:00Z"
+                  ends_at: "2026-11-02T09:00:00Z"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/ValidationError" }
+  /api/v1/businesses/{business_id}/staff/{staff_id}:
+    parameters:
+      - $ref: "#/components/parameters/BusinessID"
+      - $ref: "#/components/parameters/StaffID"
+    patch:
+      tags: [Staff]
+      summary: Update a staff member
+      description: >-
+        Requires BUSINESS_OWNER or ADMIN, and the member must belong to the
+        named business; one from another business reads as 404. Omitted fields
+        are left alone. An empty assigned_service_ids array means the member can
+        perform every service. weekly_hours replaces the member's own schedule,
+        which is what makes slot generation differ per member. Setting
+        active=false archives the member and active=true restores them.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/UpdateStaffRequest" }
+            example:
+              name: سارا محمدی
+              bio: متخصص رنگ مو
+              assigned_service_ids: [20000000-0000-0000-0000-000000000001]
+              weekly_hours:
+                - weekday: 6
+                  periods: [{ open: "10:00", close: "14:00" }]
+      responses:
+        "200":
+          description: The updated staff member.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/StaffMember" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: Another active member of this business already has that name.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+              example:
+                success: false
+                message: an active staff member with this name already exists
+                errors:
+                  - { code: STAFF_NAME_TAKEN, message: an active staff member with this name already exists }
+        "422": { $ref: "#/components/responses/ValidationError" }
+    delete:
+      tags: [Staff]
+      summary: Archive a staff member
+      description: >-
+        Requires BUSINESS_OWNER or ADMIN. This archives rather than deletes: the
+        member's record and every booking that names them survive untouched, and
+        they simply stop appearing on the public page and in newly generated
+        slots. The reply reports how many future appointments they still hold,
+        which are deliberately left alone — rehoming or cancelling them is the
+        owner's decision. Restore with PATCH and active=true.
+      responses:
+        "200":
+          description: The archived member and what they still hold.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          staff: { $ref: "#/components/schemas/StaffMember" }
+                          upcoming_bookings: { type: integer }
+              example:
+                success: true
+                message: staff member archived
+                data:
+                  staff:
+                    id: 30000000-0000-0000-0000-000000000001
+                    name: سارا
+                    active: false
+                    archived_at: "2026-08-04T09:00:00Z"
+                  upcoming_bookings: 3
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /api/v1/businesses/{business_id}/stats:
+    get:
+      tags: [Dashboard]
+      summary: Owner dashboard statistics
+      description: >-
+        Requires BUSINESS_OWNER or ADMIN. Aggregates one business over one date
+        range. Without from and to it reports the last 30 days; a range longer
+        than a year is refused. revenue_rials is the list price of the completed
+        appointments in the range and is an indication rather than an accounting
+        figure.
+      parameters:
+        - $ref: "#/components/parameters/BusinessID"
+        - $ref: "#/components/parameters/From"
+        - $ref: "#/components/parameters/To"
+      responses:
+        "200":
+          description: The dashboard figures.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/BusinessStats" }
+              example:
+                success: true
+                message: business statistics
+                data:
+                  from: "2026-07-05T09:00:00Z"
+                  to: "2026-08-04T09:00:00Z"
+                  bookings:
+                    total: 42
+                    confirmed: 8
+                    completed: 30
+                    cancelled_by_customer: 2
+                    cancelled_by_business: 1
+                    no_show: 1
+                    upcoming: 8
+                  revenue_rials: 45000000
+                  top_services:
+                    - { service_id: 20000000-0000-0000-0000-000000000001, name: کوتاهی مو, count: 24 }
+                  average_rating: 4.6
+                  review_count: 18
+                  active_staff: 3
+                  active_services: 5
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/ValidationError" }
+  /api/v1/businesses/{business_id}/preview-token:
+    post:
+      tags: [Businesses]
+      summary: Issue a preview link for an unpublished page
+      description: >-
+        Requires BUSINESS_OWNER or ADMIN. Mints a signed, short-lived token that
+        makes GET /api/v1/public/businesses/{slug} serve the page even before it
+        is published or approved. The token is bound to one business and expires
+        in 30 minutes. Preview is read-only: the response carries preview=true
+        and reports booking_acceptance.is_open as false, and public booking
+        itself is unaffected by the token.
+      parameters:
+        - $ref: "#/components/parameters/BusinessID"
+      responses:
+        "201":
+          description: The preview link.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/PreviewToken" }
+              example:
+                success: true
+                message: preview link issued
+                data:
+                  token: 10000000-0000-0000-0000-000000000001.1786950000.Zm9vYmFyYmF6
+                  expires_at: "2026-08-04T09:30:00Z"
+                  url: "https://hora.ir/api/v1/public/businesses/hora-beauty?preview_token=..."
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /api/v1/sms/webhook:
+    post:
+      tags: [Operations]
+      summary: SMS provider delivery callback
+      security: []
+      description: >-
+        Called by the SMS provider, not by a client. The request authenticates
+        itself with an HMAC-SHA256 of the raw body in X-Signature, or with the
+        shared secret in the token query parameter for providers that cannot
+        sign; both come from SMS_WEBHOOK_SECRET and the endpoint stays closed
+        until one is set. Kavenegar posts its report as a form field named data
+        holding a JSON array, which is what this endpoint expects by default.
+
+
+        Applying a report is idempotent: it matches on the provider's own
+        message id and re-states a terminal status, so a retried callback is
+        harmless, and a report naming a message this system never sent changes
+        nothing.
+      parameters:
+        - name: token
+          in: query
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              properties:
+                data:
+                  type: string
+                  description: JSON array of {messageid, status} entries.
+                  example: '[{"messageid":8792343,"status":10}]'
+      responses:
+        "200":
+          description: How many reports arrived and how many matched a message.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          received: { type: integer }
+                          applied: { type: integer }
+              example:
+                success: true
+                message: delivery receipts recorded
+                data: { received: 2, applied: 1 }
+        "400": { description: The callback payload could not be read. }
+        "401":
+          description: The callback could not be verified.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+              example:
+                success: false
+                message: the callback could not be verified
+                errors:
+                  - { code: WEBHOOK_SIGNATURE_INVALID, message: the callback could not be verified }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "503":
+          description: Callbacks are disabled because no provider or secret is configured.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+              example:
+                success: false
+                message: delivery callbacks are disabled until an SMS provider and SMS_WEBHOOK_SECRET are configured
+                errors:
+                  - { code: WEBHOOK_NOT_CONFIGURED, message: delivery callbacks are disabled }
+  /api/v1/admin/sms-messages:
+    get:
+      tags: [Admin, Operations]
+      summary: Inspect the SMS outbox
+      description: >-
+        Requires ADMIN. Shows delivery status, the provider's own error and
+        message id, and the retry count for every queued message. It is
+        admin-only because a message body can carry a verification code.
+      parameters:
+        - name: status
+          in: query
+          schema: { type: string, enum: [PENDING, SENT, DELIVERED, FAILED, CANCELLED] }
+        - name: template
+          in: query
+          schema:
+            type: string
+            enum: [BOOKING_CREATED_OWNER, BOOKING_CONFIRMED_CUSTOMER, BOOKING_CANCELLED, BOOKING_REMINDER, OTP]
+        - name: business_id
+          in: query
+          schema: { type: string, format: uuid }
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PerPage"
+      responses:
+        "200":
+          description: The outbox.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: "#/components/schemas/SMSMessage" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "422": { $ref: "#/components/responses/ValidationError" }
+  /api/v1/admin/audit-events:
+    get:
+      tags: [Admin]
+      summary: Read the audit trail
+      description: >-
+        Requires ADMIN. The append-only record of who changed what: availability
+        edits, booking status changes, the publish lifecycle, admin actions, and
+        every financial and entitlement action.
+      parameters:
+        - name: business_id
+          in: query
+          schema: { type: string, format: uuid }
+        - name: actor_id
+          in: query
+          schema: { type: string, format: uuid }
+        - name: action
+          in: query
+          schema: { type: string, example: SUBSCRIPTION_GRANTED }
+        - name: entity_type
+          in: query
+          schema: { type: string, enum: [BUSINESS, BOOKING, STAFF, REVIEW, PAYMENT, SUBSCRIPTION, PROMO_CODE] }
+        - $ref: "#/components/parameters/From"
+        - $ref: "#/components/parameters/To"
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PerPage"
+      responses:
+        "200":
+          description: The matching events, newest first.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: "#/components/schemas/AuditEvent" }
+              example:
+                success: true
+                message: audit events
+                data:
+                  - id: 9c8b7a65-4321-4fed-8cba-0987654321fe
+                    actor_id: 00000000-0000-0000-0000-000000000001
+                    actor_role: ADMIN
+                    action: SUBSCRIPTION_GRANTED
+                    entity_type: SUBSCRIPTION
+                    business_id: 10000000-0000-0000-0000-000000000001
+                    metadata: { source: admin, duration_days: 90, reason: دوره آزمایشی }
+                    created_at: "2026-08-04T09:00:00Z"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+  /api/v1/admin/stats:
+    get:
+      tags: [Admin, Dashboard]
+      summary: Superadmin dashboard statistics
+      description: >-
+        Requires ADMIN. Aggregates every business over one date range. Without
+        from and to it reports the last 30 days; a range longer than a year is
+        refused.
+      parameters:
+        - $ref: "#/components/parameters/From"
+        - $ref: "#/components/parameters/To"
+      responses:
+        "200":
+          description: The platform figures.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/PlatformStats" }
+              example:
+                success: true
+                message: platform statistics
+                data:
+                  from: "2026-07-05T09:00:00Z"
+                  to: "2026-08-04T09:00:00Z"
+                  businesses: { total: 120, active: 96, pending: 20, inactive: 4, published: 88 }
+                  bookings: { total: 3480, confirmed: 210, completed: 3100, upcoming: 210 }
+                  revenue: { succeeded_payments: 42, failed_payments: 3, gross_rials: 567000000 }
+                  active_subscriptions: 88
+                  users: 1420
+                  new_users: 61
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "422": { $ref: "#/components/responses/ValidationError" }
 components:
   securitySchemes:
     bearerAuth:
@@ -1305,6 +2252,11 @@ components:
       schema: { type: string, format: uuid }
     BookingID:
       name: booking_id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    StaffID:
+      name: staff_id
       in: path
       required: true
       schema: { type: string, format: uuid }
@@ -1444,10 +2396,303 @@ components:
                   MIN_NOTICE_REQUIRED, BOOKING_HORIZON_EXCEEDED, SLUG_TAKEN,
                   SLUG_RESERVED, BUSINESS_NOT_PUBLISHED, BUSINESS_NOT_APPROVED,
                   IDEMPOTENCY_KEY_IN_USE, REFRESH_TOKEN_INVALID, OTP_EXPIRED,
-                  OTP_INVALID, OTP_RATE_LIMITED, OTP_ALREADY_USED, and
-                  OTP_NOT_FOUND.
+                  OTP_INVALID, OTP_RATE_LIMITED, OTP_ALREADY_USED,
+                  OTP_NOT_FOUND, SUBSCRIPTION_REQUIRED, PLAN_NOT_AVAILABLE,
+                  PAYMENT_NOT_CONFIGURED, PAYMENT_WEBHOOK_INVALID,
+                  PAYMENT_AMOUNT_MISMATCH, SUBSCRIPTION_ALREADY_GRANTED,
+                  PROMO_NOT_FOUND, PROMO_EXPIRED, PROMO_USAGE_EXCEEDED,
+                  PROMO_ALREADY_REDEEMED, STAFF_NAME_TAKEN,
+                  CANCELLATION_DEADLINE_PASSED, PREVIEW_TOKEN_INVALID,
+                  WEBHOOK_NOT_CONFIGURED, and WEBHOOK_SIGNATURE_INVALID.
               message: { type: string }
               field: { type: string, description: Exact field path, for validation failures only. }
+    Plan:
+      type: object
+      description: >-
+        A purchasable subscription term. Price, currency, and duration are
+        server owned and are copied onto a payment at checkout, so a later price
+        change never rewrites what was charged.
+      properties:
+        id: { type: string, format: uuid }
+        code: { type: string, example: QUARTERLY }
+        name: { type: string }
+        description: { type: string }
+        price_rials: { type: integer, format: int64, example: 13500000 }
+        currency: { type: string, example: IRR }
+        duration_days: { type: integer, example: 90 }
+        active: { type: boolean }
+        sort_order: { type: integer }
+    CheckoutRequest:
+      type: object
+      required: [business_id]
+      description: >-
+        Names what to buy. The price is never part of the request: it is read
+        from the plan record on the server.
+      properties:
+        business_id: { type: string, format: uuid }
+        plan_code: { type: string, example: QUARTERLY, description: Either plan_code or plan_id is required. }
+        plan_id: { type: string, format: uuid }
+    Payment:
+      type: object
+      description: One checkout attempt.
+      properties:
+        id: { type: string, format: uuid }
+        business_id: { type: string, format: uuid }
+        user_id: { type: string, format: uuid }
+        plan_id: { type: string, format: uuid }
+        plan_code: { type: string }
+        amount_rials: { type: integer, format: int64 }
+        currency: { type: string, example: IRR }
+        status: { type: string, enum: [PENDING, SUCCEEDED, FAILED, CANCELLED] }
+        provider: { type: string, example: zarinpal }
+        provider_reference:
+          type: string
+          description: The gateway's handle for this checkout, which its callback names.
+        provider_payment_id:
+          type: string
+          description: The settled transaction id, present once the money moved.
+        redirect_url: { type: string, format: uri }
+        failure_reason: { type: string }
+        paid_at: { type: string, format: date-time, nullable: true }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    CheckoutResult:
+      type: object
+      properties:
+        payment: { $ref: "#/components/schemas/Payment" }
+        redirect_url: { type: string, format: uri, description: Where to send the customer. }
+        replayed:
+          type: boolean
+          description: True when this Idempotency-Key had already started a checkout.
+    WebhookResult:
+      type: object
+      properties:
+        payment_id: { type: string, format: uuid }
+        status: { type: string, enum: [PENDING, SUCCEEDED, FAILED, CANCELLED] }
+        applied:
+          type: boolean
+          description: >-
+            False when the payment was already final, which is what a replayed
+            notification looks like. The subscription reported is then the one
+            the first delivery granted.
+        subscription: { $ref: "#/components/schemas/Subscription" }
+    Subscription:
+      type: object
+      description: One term of commercial access for a business.
+      properties:
+        id: { type: string, format: uuid }
+        business_id: { type: string, format: uuid }
+        plan_id: { type: string, format: uuid, nullable: true }
+        plan_code: { type: string }
+        status: { type: string, enum: [ACTIVE, EXPIRED, CANCELLED] }
+        source:
+          type: string
+          enum: [payment, promo, admin]
+          description: How the business came by this term.
+        payment_id: { type: string, format: uuid, nullable: true }
+        promo_code_id: { type: string, format: uuid, nullable: true }
+        granted_by:
+          type: string
+          format: uuid
+          nullable: true
+          description: The admin behind an admin-sourced term.
+        starts_at: { type: string, format: date-time }
+        ends_at: { type: string, format: date-time }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    Entitlement:
+      type: object
+      description: >-
+        Whether the business currently holds commercial access. Publishing and
+        public booking both depend on it and both return SUBSCRIPTION_REQUIRED
+        when it is missing.
+      properties:
+        active: { type: boolean }
+        expires_at: { type: string, format: date-time, nullable: true }
+        subscription: { $ref: "#/components/schemas/Subscription" }
+    SubscriptionView:
+      type: object
+      properties:
+        entitlement: { $ref: "#/components/schemas/Entitlement" }
+        history:
+          type: array
+          items: { $ref: "#/components/schemas/Subscription" }
+    RedeemPromoRequest:
+      type: object
+      required: [business_id, code]
+      properties:
+        business_id: { type: string, format: uuid }
+        code: { type: string, maxLength: 80, example: WELCOME90, description: Compared case-insensitively. }
+    GrantSubscriptionRequest:
+      type: object
+      description: >-
+        Either plan_code or duration_days is required. duration_days wins when
+        both are present, which is how a fixed 90 day grant is expressed.
+      properties:
+        plan_code: { type: string, maxLength: 60, example: QUARTERLY }
+        duration_days: { type: integer, minimum: 0, maximum: 3650, example: 90 }
+        reason: { type: string, maxLength: 500, description: Recorded in the audit trail. }
+    UpdateStaffRequest:
+      type: object
+      description: >-
+        A partial edit. Omitted fields are left alone; an empty
+        assigned_service_ids array means the member can perform every service.
+      properties:
+        name: { type: string, maxLength: 160 }
+        bio: { type: string, maxLength: 1000 }
+        active:
+          type: boolean
+          description: False archives the member; true restores them.
+        user_id: { type: string, format: uuid, nullable: true }
+        assigned_service_ids:
+          type: array
+          items: { type: string, format: uuid }
+        weekly_hours:
+          type: array
+          description: The member's own schedule, used when generating their slots.
+          items: { $ref: "#/components/schemas/WeeklyHours" }
+        working_hours:
+          type: array
+          description: Legacy alternative to weekly_hours, used only when weekly_hours is absent.
+          items: { $ref: "#/components/schemas/WorkingPeriod" }
+    StaffMember:
+      type: object
+      description: >-
+        One member of a business roster. An archived member keeps every booking
+        that names them but no longer appears on the public page or in slots.
+      properties:
+        id: { type: string, format: uuid }
+        business_id: { type: string, format: uuid }
+        user_id: { type: string, format: uuid, nullable: true }
+        name: { type: string }
+        bio: { type: string }
+        active: { type: boolean }
+        assigned_service_ids:
+          type: array
+          description: An empty list means the member can perform every service.
+          items: { type: string, format: uuid }
+        weekly_hours:
+          type: array
+          items: { $ref: "#/components/schemas/WeeklyHours" }
+        archived_at: { type: string, format: date-time, nullable: true }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    PreviewToken:
+      type: object
+      description: A signed, short-lived link that shows an unpublished page.
+      properties:
+        token: { type: string }
+        expires_at: { type: string, format: date-time }
+        url: { type: string, format: uri, description: Ready-made link, when a public base URL is configured. }
+    BookingCounts:
+      type: object
+      properties:
+        total: { type: integer }
+        pending: { type: integer }
+        confirmed: { type: integer }
+        completed: { type: integer }
+        cancelled_by_customer: { type: integer }
+        cancelled_by_business: { type: integer }
+        no_show: { type: integer }
+        upcoming: { type: integer, description: Confirmed appointments that have not happened yet. }
+    BusinessStats:
+      type: object
+      properties:
+        from: { type: string, format: date-time }
+        to: { type: string, format: date-time }
+        bookings: { $ref: "#/components/schemas/BookingCounts" }
+        revenue_rials:
+          type: integer
+          format: int64
+          description: >-
+            List price of the completed appointments in the range. It knows
+            nothing about discounts or money settled outside the system.
+        top_services:
+          type: array
+          items:
+            type: object
+            properties:
+              service_id: { type: string, format: uuid }
+              name: { type: string }
+              count: { type: integer }
+        average_rating: { type: number, format: double }
+        review_count: { type: integer }
+        active_staff: { type: integer }
+        active_services: { type: integer }
+    PlatformStats:
+      type: object
+      properties:
+        from: { type: string, format: date-time }
+        to: { type: string, format: date-time }
+        businesses:
+          type: object
+          properties:
+            total: { type: integer }
+            active: { type: integer }
+            pending: { type: integer }
+            inactive: { type: integer }
+            published: { type: integer }
+        bookings: { $ref: "#/components/schemas/BookingCounts" }
+        revenue:
+          type: object
+          properties:
+            succeeded_payments: { type: integer }
+            failed_payments: { type: integer }
+            gross_rials: { type: integer, format: int64 }
+        active_subscriptions: { type: integer }
+        users: { type: integer }
+        new_users: { type: integer }
+    SMSMessage:
+      type: object
+      description: One queued outbound message, as the operator view shows it.
+      properties:
+        id: { type: string, format: uuid }
+        recipient_phone: { type: string }
+        template:
+          type: string
+          enum: [BOOKING_CREATED_OWNER, BOOKING_CONFIRMED_CUSTOMER, BOOKING_CANCELLED, BOOKING_REMINDER, OTP]
+        body: { type: string }
+        status:
+          type: string
+          enum: [PENDING, SENT, DELIVERED, FAILED, CANCELLED]
+          description: SENT means a provider accepted it; DELIVERED means a receipt confirmed it reached a handset.
+        attempts: { type: integer }
+        max_attempts: { type: integer }
+        scheduled_at: { type: string, format: date-time }
+        sent_at: { type: string, format: date-time, nullable: true }
+        delivered_at: { type: string, format: date-time, nullable: true }
+        last_error: { type: string }
+        provider: { type: string, example: kavenegar }
+        provider_message_id: { type: string }
+        provider_status: { type: string, description: The vendor's own last word, kept verbatim. }
+        business_id: { type: string, format: uuid, nullable: true }
+        booking_id: { type: string, format: uuid, nullable: true }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    AuditEvent:
+      type: object
+      description: One recorded change. The trail is append-only.
+      properties:
+        id: { type: string, format: uuid }
+        actor_id: { type: string, format: uuid, nullable: true }
+        actor_role: { type: string, example: ADMIN }
+        action:
+          type: string
+          description: >-
+            Stable action name. Known values include AVAILABILITY_REPLACED,
+            AVAILABILITY_DATE_SET, AVAILABILITY_DATE_CLEARED, BOOKING_CREATED,
+            BOOKING_STATUS_CHANGED, BUSINESS_PUBLISHED, BUSINESS_UNPUBLISHED,
+            ADMIN_BUSINESS_STATUS_SET, ADMIN_REVIEW_STATUS_SET, STAFF_UPDATED,
+            STAFF_ARCHIVED, PAYMENT_STARTED, PAYMENT_SUCCEEDED, PAYMENT_FAILED,
+            SUBSCRIPTION_GRANTED, and PROMO_REDEEMED.
+        entity_type:
+          type: string
+          enum: [BUSINESS, BOOKING, STAFF, REVIEW, PAYMENT, SUBSCRIPTION, PROMO_CODE]
+        entity_id: { type: string, format: uuid, nullable: true }
+        business_id: { type: string, format: uuid, nullable: true }
+        metadata: { type: object }
+        client_ip: { type: string }
+        created_at: { type: string, format: date-time }
     RegisterRequest:
       type: object
       required: [username, password]
@@ -1629,6 +2874,18 @@ components:
           maximum: 43200
           default: 0
           description: Queues a reminder SMS this many minutes before the appointment. Zero disables it.
+        cancellation_deadline_hours:
+          type: integer
+          minimum: 0
+          maximum: 720
+          default: 0
+          description: >-
+            How long before an appointment a customer may still cancel it
+            themselves. Zero means they always can. It is enforced server-side
+            on the public cancellation endpoint, which returns
+            CANCELLATION_DEADLINE_PASSED once the window has closed. The owner
+            can cancel at any time.
+          example: 24
         online_booking_hours: { $ref: "#/components/schemas/OnlineBookingHours" }
     Availability:
       type: object
@@ -1680,6 +2937,35 @@ components:
         primary: { type: string, pattern: "^#[0-9A-Fa-f]{6}$", example: "#2563EB" }
         secondary: { type: string, pattern: "^#[0-9A-Fa-f]{6}$", example: "#0F172A" }
         accent: { type: string, pattern: "^#[0-9A-Fa-f]{6}$", example: "#F59E0B" }
+    SocialLink:
+      type: object
+      required: [platform, url]
+      description: One external profile the public page links to.
+      properties:
+        platform:
+          type: string
+          pattern: "^[a-z0-9][a-z0-9_-]{1,30}$"
+          description: Free-form key, normalized to lowercase, unique within the list.
+          example: instagram
+        url:
+          type: string
+          format: uri
+          maxLength: 500
+          description: Absolute http or https address. Any other scheme is rejected with HTTP 422.
+          example: "https://instagram.com/hora"
+        label: { type: string, maxLength: 80, example: اینستاگرام }
+    Branding:
+      type: object
+      description: >-
+        Presentation copy and social links for the public page, kept as one
+        structured document.
+      properties:
+        tagline: { type: string, maxLength: 160, example: زیبایی در آرامش }
+        about: { type: string, maxLength: 4000 }
+        social_links:
+          type: array
+          maxItems: 12
+          items: { $ref: "#/components/schemas/SocialLink" }
     Logo:
       type: object
       nullable: true
@@ -1741,6 +3027,7 @@ components:
             Id returned by POST /api/v1/uploads/images. Optional, but when sent
             it must reference an image uploaded by the same owner.
         theme_colors: { $ref: "#/components/schemas/ThemeColors" }
+        branding: { $ref: "#/components/schemas/Branding" }
         cover_image_url: { type: string }
         gallery_image_urls:
           type: array
@@ -1776,6 +3063,7 @@ components:
           allOf:
             - $ref: "#/components/schemas/ThemeColors"
           description: Replaces all three colours at once; a partial object is rejected with HTTP 422.
+        branding: { $ref: "#/components/schemas/Branding" }
         cover_image_url: { type: string }
         gallery_image_urls: { type: array, items: { type: string } }
         weekly_hours: { type: array, items: { $ref: "#/components/schemas/WeeklyHours" } }
@@ -1804,6 +3092,7 @@ components:
         phone: { type: string }
         logo: { $ref: "#/components/schemas/Logo" }
         theme_colors: { $ref: "#/components/schemas/ThemeColors" }
+        branding: { $ref: "#/components/schemas/Branding" }
         cover_image_url: { type: string }
         gallery_image_urls: { type: array, items: { type: string } }
         timezone: { type: string, example: Asia/Tehran }
@@ -1869,6 +3158,14 @@ components:
         duration_minutes: { type: integer, example: 45 }
         price_rials: { type: integer, format: int64, minimum: 0, example: 1500000 }
         active: { type: boolean }
+        sort_order:
+          type: integer
+          minimum: 0
+          maximum: 10000
+          default: 0
+          description: >-
+            Position in the public list. Ties fall back to the name, so the
+            order is stable even when several services share a position.
     UpdateServiceRequest:
       type: object
       properties:
@@ -1877,6 +3174,14 @@ components:
         duration_minutes: { type: integer, minimum: 1 }
         price_rials: { type: integer, format: int64, minimum: 0 }
         active: { type: boolean }
+        sort_order:
+          type: integer
+          minimum: 0
+          maximum: 10000
+          default: 0
+          description: >-
+            Position in the public list. Ties fall back to the name, so the
+            order is stable even when several services share a position.
     CreateStaffRequest:
       type: object
       required: [name]

@@ -25,6 +25,25 @@ type Config struct {
 	SMSProvider     string
 	SMSMaxAttempts  int
 	SMSPollInterval time.Duration
+	// SMSWebhookSecret authenticates provider delivery callbacks. The callback
+	// endpoint stays closed while it is empty.
+	SMSWebhookSecret string
+	// Kavenegar is the domestic Iranian gateway this deployment ships with.
+	KavenegarAPIKey  string
+	KavenegarSender  string
+	KavenegarBaseURL string
+
+	// PaymentProvider selects the checkout gateway. "sandbox" settles nothing
+	// and is refused in production.
+	PaymentProvider string
+	// PaymentCallbackURL is where the gateway returns the customer. It is
+	// server owned so a client can never redirect a payment elsewhere.
+	PaymentCallbackURL string
+	// PaymentWebhookSecret authenticates gateway notifications. The endpoint
+	// stays closed while it is empty.
+	PaymentWebhookSecret string
+	ZarinpalMerchantID   string
+	ZarinpalBaseURL      string
 
 	OTPCodeLength int
 	OTPTTL        time.Duration
@@ -49,13 +68,26 @@ func Load() Config {
 		SMSProvider:        strings.ToLower(getEnv("SMS_PROVIDER", "log")),
 		SMSMaxAttempts:     getIntEnv("SMS_MAX_ATTEMPTS", 5),
 		SMSPollInterval:    getDurationEnv("SMS_POLL_INTERVAL", 10*time.Second),
-		OTPCodeLength:      getIntEnv("OTP_CODE_LENGTH", 5),
-		OTPTTL:             getDurationEnv("OTP_TTL", 5*time.Minute),
-		OTPExposeCode:      getBoolEnv("OTP_EXPOSE_CODE", true),
+		SMSWebhookSecret:   getEnv("SMS_WEBHOOK_SECRET", ""),
+		KavenegarAPIKey:    getEnv("SMS_KAVENEGAR_API_KEY", ""),
+		KavenegarSender:    getEnv("SMS_KAVENEGAR_SENDER", ""),
+		KavenegarBaseURL:   getEnv("SMS_KAVENEGAR_BASE_URL", ""),
+
+		PaymentProvider:      strings.ToLower(getEnv("PAYMENT_PROVIDER", "sandbox")),
+		PaymentCallbackURL:   getEnv("PAYMENT_CALLBACK_URL", ""),
+		PaymentWebhookSecret: getEnv("PAYMENT_WEBHOOK_SECRET", ""),
+		ZarinpalMerchantID:   getEnv("PAYMENT_ZARINPAL_MERCHANT_ID", ""),
+		ZarinpalBaseURL:      getEnv("PAYMENT_ZARINPAL_BASE_URL", ""),
+		OTPCodeLength:        getIntEnv("OTP_CODE_LENGTH", 5),
+		OTPTTL:               getDurationEnv("OTP_TTL", 5*time.Minute),
+		OTPExposeCode:        getBoolEnv("OTP_EXPOSE_CODE", true),
 	}
 	if cfg.IsProduction() {
 		// Nothing in production may hand out verification codes over the API.
 		cfg.OTPExposeCode = false
+	}
+	if cfg.PaymentCallbackURL == "" && cfg.PublicBaseURL != "" {
+		cfg.PaymentCallbackURL = cfg.PublicBaseURL + "/api/v1/payments/webhook"
 	}
 	return cfg
 }

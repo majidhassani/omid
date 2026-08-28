@@ -17,6 +17,7 @@ import (
 	"github.com/majid/omid-booking/internal/domain/session"
 	"github.com/majid/omid-booking/internal/domain/user"
 	"github.com/majid/omid-booking/internal/shared/apperror"
+	"github.com/majid/omid-booking/internal/shared/clock"
 	phoneutil "github.com/majid/omid-booking/internal/shared/phone"
 )
 
@@ -28,13 +29,13 @@ type AuthService struct {
 	issuer   auth.TokenIssuer
 	notifier *Notifier
 	options  Options
-	now      func() time.Time
+	now      clock.Clock
 }
 
 func NewAuthService(users user.Repository, otps otp.Repository, sessions session.Repository, hasher auth.PasswordHasher, issuer auth.TokenIssuer, notifier *Notifier, options Options) *AuthService {
 	return &AuthService{
 		users: users, otps: otps, sessions: sessions, hasher: hasher,
-		issuer: issuer, notifier: notifier, options: options.withDefaults(), now: time.Now,
+		issuer: issuer, notifier: notifier, options: options.withDefaults(), now: options.Now.Or(clock.System),
 	}
 }
 
@@ -98,7 +99,7 @@ func (s *AuthService) RequestOTP(ctx context.Context, rawPhone string, purpose o
 	if !purpose.Valid() {
 		return nil, apperror.NewField("purpose", "purpose must be REGISTER or LOGIN")
 	}
-	now := s.now().UTC()
+	now := s.now.UTC()
 
 	count, err := s.otps.CountRecentByPhone(ctx, phone, now.Add(-otpRequestWindow))
 	if err != nil {
@@ -173,7 +174,7 @@ func (s *AuthService) VerifyOTP(ctx context.Context, rawPhone, code, fullName st
 		}
 		return nil, err
 	}
-	now := s.now().UTC()
+	now := s.now.UTC()
 	if now.After(challenge.ExpiresAt) {
 		return nil, apperror.NewDetailed(apperror.Unauthenticated, otp.CodeExpired, "code has expired", nil)
 	}
@@ -212,7 +213,7 @@ func (s *AuthService) VerifyOTP(ctx context.Context, rawPhone, code, fullName st
 		if strings.TrimSpace(fullName) == "" {
 			return nil, apperror.NewField("full_name", "full_name is required for registration")
 		}
-		u, err = user.NewWithPhone(phone, fullName, role)
+		u, err = user.NewWithPhone(phone, fullName, role, now)
 		if err != nil {
 			return nil, err
 		}
@@ -283,7 +284,7 @@ func (s *AuthService) Register(ctx context.Context, input RegisterInput, request
 	if err != nil {
 		return nil, apperror.Wrap(apperror.Internal, "could not hash password", err)
 	}
-	u, err := user.New(input.Username, hash, input.FullName, input.Role)
+	u, err := user.New(input.Username, hash, input.FullName, input.Role, s.now.UTC())
 	if err != nil {
 		return nil, err
 	}
@@ -325,7 +326,7 @@ func (s *AuthService) Refresh(ctx context.Context, rawToken string, request Requ
 		}
 		return nil, err
 	}
-	now := s.now().UTC()
+	now := s.now.UTC()
 	if !stored.Active(now) {
 		// A token that was already rotated is being replayed, which means the
 		// old value leaked. Signing out is different: it revokes without a
@@ -362,7 +363,7 @@ func (s *AuthService) Logout(ctx context.Context, userID uuid.UUID, rawToken str
 	if s.sessions == nil {
 		return 0, apperror.New(apperror.Unavailable, "sessions are not configured")
 	}
-	now := s.now().UTC()
+	now := s.now.UTC()
 	if allSessions {
 		return s.sessions.RevokeAllForUser(ctx, userID, now)
 	}
@@ -398,7 +399,7 @@ func (s *AuthService) issue(ctx context.Context, u user.User, request RequestCon
 	if s.sessions == nil {
 		return result, nil
 	}
-	value, token, err := s.newRefreshToken(u, request, s.now().UTC())
+	value, token, err := s.newRefreshToken(u, request, s.now.UTC())
 	if err != nil {
 		return nil, err
 	}

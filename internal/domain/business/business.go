@@ -2,6 +2,8 @@ package business
 
 import (
 	"context"
+	"fmt"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
@@ -37,6 +39,80 @@ type Logo struct {
 	Height   *int      `json:"height"`
 }
 
+// SocialLink is one external profile the public page links to.
+type SocialLink struct {
+	// Platform is a free-form key such as instagram or telegram, normalized to
+	// lowercase so the frontend can map it onto an icon.
+	Platform string `json:"platform"`
+	URL      string `json:"url"`
+	Label    string `json:"label,omitempty"`
+}
+
+// Branding is the presentation copy and the social links of a public page. It
+// is one document rather than a scatter of loose columns, so adding a field
+// later does not need a schema change.
+type Branding struct {
+	Tagline     string       `json:"tagline"`
+	About       string       `json:"about"`
+	SocialLinks []SocialLink `json:"social_links"`
+}
+
+// DefaultBranding is what a business starts with: nothing said, nothing linked.
+func DefaultBranding() Branding {
+	return Branding{SocialLinks: []SocialLink{}}
+}
+
+var socialPlatformPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{1,30}$`)
+
+// NormalizeBranding validates the copy and the links, and reports the exact
+// path of whatever is wrong.
+func NormalizeBranding(input Branding, prefix string) (Branding, error) {
+	branding := Branding{
+		Tagline:     strings.TrimSpace(input.Tagline),
+		About:       strings.TrimSpace(input.About),
+		SocialLinks: []SocialLink{},
+	}
+	if len(branding.Tagline) > 160 {
+		return branding, apperror.NewField(prefix+".tagline", "tagline must be at most 160 characters")
+	}
+	if len(branding.About) > 4000 {
+		return branding, apperror.NewField(prefix+".about", "about must be at most 4000 characters")
+	}
+	if len(input.SocialLinks) > 12 {
+		return branding, apperror.NewField(prefix+".social_links", "at most 12 social links are allowed")
+	}
+	seen := map[string]bool{}
+	for index, link := range input.SocialLinks {
+		path := fmt.Sprintf("%s.social_links[%d]", prefix, index)
+		platform := strings.ToLower(strings.TrimSpace(link.Platform))
+		if !socialPlatformPattern.MatchString(platform) {
+			return branding, apperror.NewField(path+".platform",
+				"platform must be 2-31 lowercase letters, numbers, hyphens, or underscores")
+		}
+		if seen[platform] {
+			return branding, apperror.NewField(path+".platform", "platform must be unique")
+		}
+		seen[platform] = true
+
+		value := strings.TrimSpace(link.URL)
+		parsed, err := url.Parse(value)
+		// Only absolute http(s) links are stored: the frontend renders these
+		// straight into an anchor, so a javascript: URL must never reach it.
+		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+			return branding, apperror.NewField(path+".url", "url must be an absolute http or https address")
+		}
+		if len(value) > 500 {
+			return branding, apperror.NewField(path+".url", "url must be at most 500 characters")
+		}
+		label := strings.TrimSpace(link.Label)
+		if len(label) > 80 {
+			return branding, apperror.NewField(path+".label", "label must be at most 80 characters")
+		}
+		branding.SocialLinks = append(branding.SocialLinks, SocialLink{Platform: platform, URL: value, Label: label})
+	}
+	return branding, nil
+}
+
 // BookingAcceptance reports whether the public page may take new requests.
 type BookingAcceptance struct {
 	IsOpen    bool       `json:"is_open"`
@@ -58,6 +134,7 @@ type Business struct {
 	Logo             *Logo       `json:"logo"`
 	LogoFileID       *uuid.UUID  `json:"-"`
 	ThemeColors      ThemeColors `json:"theme_colors"`
+	Branding         Branding    `json:"branding"`
 	CoverImageURL    string      `json:"cover_image_url"`
 	GalleryImageURLs []string    `json:"gallery_image_urls"`
 
@@ -75,6 +152,18 @@ type Business struct {
 	CreatedAt     time.Time  `json:"created_at"`
 	UpdatedAt     time.Time  `json:"updated_at"`
 	DeletedAt     *time.Time `json:"deleted_at,omitempty"`
+}
+
+// AdminFilter is the console listing shape: free-text search, typed filters,
+// an explicit sort, and pagination, the same as every other admin listing.
+type AdminFilter struct {
+	// Search matches the name, slug, or phone.
+	Search     string
+	Status     *Status
+	Published  *bool
+	Category   string
+	Sort       string
+	Pagination pagination.Page
 }
 
 type SearchFilter struct {
@@ -121,7 +210,7 @@ func NormalizeThemeColors(colors ThemeColors, prefix string) (ThemeColors, error
 	return colors, nil
 }
 
-func New(ownerID uuid.UUID, name, description, category, address string, lat, lng float64, phone string) (*Business, error) {
+func New(ownerID uuid.UUID, name, description, category, address string, lat, lng float64, phone string, now time.Time) (*Business, error) {
 	if ownerID == uuid.Nil {
 		return nil, apperror.New(apperror.Invalid, "owner id is required")
 	}
@@ -133,7 +222,7 @@ func New(ownerID uuid.UUID, name, description, category, address string, lat, ln
 	if category == "" {
 		return nil, apperror.New(apperror.Invalid, "business category is required")
 	}
-	now := time.Now().UTC()
+	now = now.UTC()
 	return &Business{
 		ID:               uuid.New(),
 		OwnerID:          ownerID,
@@ -147,6 +236,7 @@ func New(ownerID uuid.UUID, name, description, category, address string, lat, ln
 		Phone:            strings.TrimSpace(phone),
 		GalleryImageURLs: []string{},
 		ThemeColors:      DefaultThemeColors(),
+		Branding:         DefaultBranding(),
 		WeeklyHours:      common.DefaultWeeklyHours(),
 		BookingSettings:  common.DefaultBookingSettings(),
 		Status:           StatusPending,
@@ -194,7 +284,7 @@ type Repository interface {
 	FindBySlug(ctx context.Context, slug string) (*Business, error)
 	ListByOwner(ctx context.Context, ownerID uuid.UUID) ([]Business, error)
 	Search(ctx context.Context, filter SearchFilter) ([]Business, int, error)
-	ListAdmin(ctx context.Context, page pagination.Page) ([]Business, int, error)
+	ListAdmin(ctx context.Context, filter AdminFilter) ([]Business, int, error)
 	UpdateStatus(ctx context.Context, id uuid.UUID, status Status) error
 	UpdateRatingSummary(ctx context.Context, id uuid.UUID) error
 	SlugExists(ctx context.Context, slug string, excludeID *uuid.UUID) (bool, error)

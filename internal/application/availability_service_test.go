@@ -358,7 +358,7 @@ func TestAvailabilityRoundTripsThroughTheRepository(t *testing.T) {
 			OnlineBookingHours: common.OnlineBookingHours{Enabled: true, Open: "07:00", Close: "23:00"},
 		},
 	}
-	stored, err := fixture.service.Replace(context.Background(), fixture.ownerID, "BUSINESS_OWNER", fixture.businessID, input)
+	stored, err := fixture.service.Replace(context.Background(), ownerActor(fixture.ownerID), "BUSINESS_OWNER", fixture.businessID, input)
 	if err != nil {
 		t.Fatalf("replace availability: %v", err)
 	}
@@ -386,7 +386,7 @@ func TestInvalidAvailabilityStoresNothing(t *testing.T) {
 		WeeklyHours:     []common.WeeklyHours{{Weekday: 6, Periods: []common.Period{{Open: "09:00", Close: "13:00"}}}},
 		BookingSettings: defaultSettings(),
 	}
-	if _, err := fixture.service.Replace(context.Background(), fixture.ownerID, "BUSINESS_OWNER", fixture.businessID, good); err != nil {
+	if _, err := fixture.service.Replace(context.Background(), ownerActor(fixture.ownerID), "BUSINESS_OWNER", fixture.businessID, good); err != nil {
 		t.Fatal(err)
 	}
 
@@ -396,7 +396,7 @@ func TestInvalidAvailabilityStoresNothing(t *testing.T) {
 		{Date: "2026-08-09", Closed: true},
 		{Date: "2026-08-10", Mode: common.ModePeriods, Periods: []common.Period{{Open: "12:00", Close: "bad"}}},
 	}
-	_, err := fixture.service.Replace(context.Background(), fixture.ownerID, "BUSINESS_OWNER", fixture.businessID, bad)
+	_, err := fixture.service.Replace(context.Background(), ownerActor(fixture.ownerID), "BUSINESS_OWNER", fixture.businessID, bad)
 	if apperror.KindOf(err) != apperror.Validation {
 		t.Fatalf("expected a validation error, got %v", err)
 	}
@@ -419,7 +419,7 @@ func TestSetAndDeleteSingleDate(t *testing.T) {
 	now := time.Date(2026, 8, 3, 6, 0, 0, 0, loc)
 	fixture := newAvailabilityFixture(t, now, defaultSettings())
 
-	override, err := fixture.service.SetDate(context.Background(), fixture.ownerID, "BUSINESS_OWNER", fixture.businessID, "2026-08-09", common.DateOverride{
+	override, err := fixture.service.SetDate(context.Background(), ownerActor(fixture.ownerID), "BUSINESS_OWNER", fixture.businessID, "2026-08-09", common.DateOverride{
 		Mode:          common.ModeExplicitSlots,
 		ExplicitSlots: []common.ExplicitSlot{{Start: "14:00"}, {Start: "09:00"}},
 	})
@@ -431,7 +431,7 @@ func TestSetAndDeleteSingleDate(t *testing.T) {
 	}
 
 	// Sending the date again replaces the whole slot list rather than merging.
-	override, err = fixture.service.SetDate(context.Background(), fixture.ownerID, "BUSINESS_OWNER", fixture.businessID, "2026-08-09", common.DateOverride{
+	override, err = fixture.service.SetDate(context.Background(), ownerActor(fixture.ownerID), "BUSINESS_OWNER", fixture.businessID, "2026-08-09", common.DateOverride{
 		Mode:          common.ModeExplicitSlots,
 		ExplicitSlots: []common.ExplicitSlot{{Start: "11:00"}},
 	})
@@ -442,10 +442,10 @@ func TestSetAndDeleteSingleDate(t *testing.T) {
 		t.Fatalf("expected the slot list to be replaced, got %+v", override.ExplicitSlots)
 	}
 
-	if err := fixture.service.DeleteDate(context.Background(), fixture.ownerID, "BUSINESS_OWNER", fixture.businessID, "2026-08-09"); err != nil {
+	if err := fixture.service.DeleteDate(context.Background(), ownerActor(fixture.ownerID), "BUSINESS_OWNER", fixture.businessID, "2026-08-09"); err != nil {
 		t.Fatalf("delete date: %v", err)
 	}
-	if err := fixture.service.DeleteDate(context.Background(), fixture.ownerID, "BUSINESS_OWNER", fixture.businessID, "2026-08-09"); apperror.KindOf(err) != apperror.NotFound {
+	if err := fixture.service.DeleteDate(context.Background(), ownerActor(fixture.ownerID), "BUSINESS_OWNER", fixture.businessID, "2026-08-09"); apperror.KindOf(err) != apperror.NotFound {
 		t.Fatalf("expected a second delete to report not found, got %v", err)
 	}
 }
@@ -458,13 +458,13 @@ func TestAvailabilityRejectsAnotherOwner(t *testing.T) {
 	if _, err := fixture.service.Get(context.Background(), intruder, "BUSINESS_OWNER", fixture.businessID, nil, nil); apperror.KindOf(err) != apperror.Forbidden {
 		t.Fatalf("expected reading another owner's availability to be refused, got %v", err)
 	}
-	_, err := fixture.service.Replace(context.Background(), intruder, "BUSINESS_OWNER", fixture.businessID, common.Availability{
+	_, err := fixture.service.Replace(context.Background(), ownerActor(intruder), "BUSINESS_OWNER", fixture.businessID, common.Availability{
 		Timezone: "Asia/Tehran", WeeklyHours: openEveryDay("09:00", "20:00"), BookingSettings: defaultSettings(),
 	})
 	if apperror.KindOf(err) != apperror.Forbidden {
 		t.Fatalf("expected writing another owner's availability to be refused, got %v", err)
 	}
-	if err := fixture.service.DeleteDate(context.Background(), intruder, "BUSINESS_OWNER", fixture.businessID, "2026-08-09"); apperror.KindOf(err) != apperror.Forbidden {
+	if err := fixture.service.DeleteDate(context.Background(), ownerActor(intruder), "BUSINESS_OWNER", fixture.businessID, "2026-08-09"); apperror.KindOf(err) != apperror.Forbidden {
 		t.Fatalf("expected deleting another owner's exception to be refused, got %v", err)
 	}
 }

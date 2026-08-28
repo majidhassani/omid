@@ -218,7 +218,7 @@ func TestPublishIsSeparateFromAdminApproval(t *testing.T) {
 	if created.Published {
 		t.Fatal("a new business must start unpublished")
 	}
-	published, err := fixture.service.SetPublished(context.Background(), fixture.ownerID, "BUSINESS_OWNER", created.ID, true)
+	published, err := fixture.service.SetPublished(context.Background(), ownerActor(fixture.ownerID), "BUSINESS_OWNER", created.ID, true)
 	if err != nil {
 		t.Fatalf("publish: %v", err)
 	}
@@ -234,7 +234,7 @@ func TestPublishIsSeparateFromAdminApproval(t *testing.T) {
 		t.Fatalf("expected an unapproved business to stay unbookable, got %v", published.Bookable())
 	}
 
-	if _, err := fixture.service.SetPublished(context.Background(), uuid.New(), "BUSINESS_OWNER", created.ID, false); apperror.KindOf(err) != apperror.Forbidden {
+	if _, err := fixture.service.SetPublished(context.Background(), ownerActor(uuid.New()), "BUSINESS_OWNER", created.ID, false); apperror.KindOf(err) != apperror.Forbidden {
 		t.Fatalf("expected another owner to be refused, got %v", err)
 	}
 }
@@ -307,7 +307,7 @@ func TestPublicBusinessRequiresPublishAndApproval(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := fixture.service.GetPublicBusiness(context.Background(), "hora-beauty"); apperror.CodeOf(err) != "BUSINESS_NOT_PUBLISHED" {
+	if _, err := fixture.service.GetPublicBusiness(context.Background(), "hora-beauty", ""); apperror.CodeOf(err) != "BUSINESS_NOT_PUBLISHED" {
 		t.Fatalf("expected BUSINESS_NOT_PUBLISHED, got %v", err)
 	}
 
@@ -320,7 +320,7 @@ func TestPublicBusinessRequiresPublishAndApproval(t *testing.T) {
 	}
 
 	// 08:00 UTC is 11:30 in Tehran, inside the acceptance window.
-	page, err := fixture.service.GetPublicBusiness(context.Background(), "hora-beauty")
+	page, err := fixture.service.GetPublicBusiness(context.Background(), "hora-beauty", "")
 	if err != nil {
 		t.Fatalf("public page: %v", err)
 	}
@@ -347,7 +347,7 @@ func TestPublicBusinessReportsWhenAcceptanceReopens(t *testing.T) {
 	}
 
 	// 08:00 UTC is 11:30 in Tehran, after the window closed at 09:00.
-	page, err := fixture.service.GetPublicBusiness(context.Background(), "hora-beauty")
+	page, err := fixture.service.GetPublicBusiness(context.Background(), "hora-beauty", "")
 	if err != nil {
 		t.Fatal(err)
 	}

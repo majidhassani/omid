@@ -58,6 +58,14 @@ func NewRouter(services application.Services, files file.Repository, issuer auth
 	api.GET("/public/businesses/:slug", h.getPublicBusiness)
 	api.POST("/public/bookings", rateLimitMiddleware(10, time.Minute), h.createGuestBooking)
 	api.GET("/public/bookings/:booking_id", h.getGuestBooking)
+	// The SMS provider calls this itself, so the handler authenticates the
+	// request rather than relying on a bearer token.
+	api.POST("/sms/webhook", rateLimitMiddleware(120, time.Minute), h.smsDeliveryWebhook)
+	// The price list is public so the wizard can show it before sign-up.
+	api.GET("/plans", h.listPlans)
+	// The payment gateway calls this itself; the adapter verifies it.
+	api.POST("/payments/webhook", rateLimitMiddleware(120, time.Minute), h.paymentWebhook)
+	api.GET("/payments/webhook", rateLimitMiddleware(120, time.Minute), h.paymentWebhook)
 	api.POST("/public/bookings/:booking_id/cancel", rateLimitMiddleware(10, time.Minute), h.cancelGuestBooking)
 
 	api.GET("/businesses", h.searchBusinesses)
@@ -85,6 +93,11 @@ func NewRouter(services application.Services, files file.Repository, issuer auth
 	owner.PUT("/availability/dates/:date", h.setAvailabilityDate)
 	owner.DELETE("/availability/dates/:date", h.deleteAvailabilityDate)
 	owner.POST("/bookings/manual", h.createManualBooking)
+	owner.GET("/subscription", h.getSubscription)
+	owner.GET("/stats", h.businessStats)
+	owner.POST("/preview-token", h.createPreviewToken)
+	owner.PATCH("/staff/:staff_id", h.updateStaff)
+	owner.DELETE("/staff/:staff_id", h.archiveStaff)
 	protected.POST("/businesses/:business_id/services", requireRoles(user.RoleBusinessOwner, user.RoleAdmin), h.createService)
 	protected.PATCH("/businesses/:business_id/services/:service_id", requireRoles(user.RoleBusinessOwner, user.RoleAdmin), h.updateService)
 	protected.DELETE("/businesses/:business_id/services/:service_id", requireRoles(user.RoleBusinessOwner, user.RoleAdmin), h.deleteService)
@@ -100,6 +113,10 @@ func NewRouter(services application.Services, files file.Repository, issuer auth
 	protected.PATCH("/bookings/:booking_id/cancel", h.cancelBooking)
 	protected.GET("/staff/:staff_id/bookings", requireRoles(user.RoleStaff, user.RoleAdmin), h.listStaffBookings)
 
+	protected.POST("/payments/checkout", requireRoles(user.RoleBusinessOwner, user.RoleAdmin), h.startCheckout)
+	protected.GET("/payments/:payment_id", requireRoles(user.RoleBusinessOwner, user.RoleAdmin), h.getPayment)
+	protected.POST("/promo-codes/redeem", requireRoles(user.RoleBusinessOwner, user.RoleAdmin), h.redeemPromoCode)
+
 	protected.POST("/reviews", requireRoles(user.RoleCustomer), h.createReview)
 	protected.GET("/favorites", requireRoles(user.RoleCustomer), h.listFavorites)
 	protected.POST("/favorites/:business_id", requireRoles(user.RoleCustomer), h.addFavorite)
@@ -114,6 +131,10 @@ func NewRouter(services application.Services, files file.Repository, issuer auth
 	admin.GET("/bookings", h.adminListBookings)
 	admin.GET("/reviews", h.adminListReviews)
 	admin.PATCH("/reviews/:review_id/status", h.adminSetReviewStatus)
+	admin.GET("/sms-messages", h.adminListSMS)
+	admin.POST("/businesses/:business_id/subscriptions/grant", h.adminGrantSubscription)
+	admin.GET("/audit-events", h.adminListAuditEvents)
+	admin.GET("/stats", h.adminStats)
 
 	return r
 }

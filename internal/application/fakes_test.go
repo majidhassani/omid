@@ -3,10 +3,13 @@ package application
 import (
 	"context"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/majid/omid-booking/internal/domain/audit"
+	"github.com/majid/omid-booking/internal/domain/billing"
 	"github.com/majid/omid-booking/internal/domain/booking"
 	"github.com/majid/omid-booking/internal/domain/business"
 	"github.com/majid/omid-booking/internal/domain/common"
@@ -18,7 +21,6 @@ import (
 	"github.com/majid/omid-booking/internal/domain/staff"
 	"github.com/majid/omid-booking/internal/domain/user"
 	"github.com/majid/omid-booking/internal/shared/apperror"
-	"github.com/majid/omid-booking/internal/shared/pagination"
 )
 
 type fakeBusinessRepo struct {
@@ -99,8 +101,26 @@ func (r *fakeBusinessRepo) Search(ctx context.Context, filter business.SearchFil
 	return nil, 0, nil
 }
 
-func (r *fakeBusinessRepo) ListAdmin(ctx context.Context, page pagination.Page) ([]business.Business, int, error) {
-	return nil, 0, nil
+func (r *fakeBusinessRepo) ListAdmin(ctx context.Context, filter business.AdminFilter) ([]business.Business, int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	items := []business.Business{}
+	for _, item := range r.items {
+		if filter.Status != nil && item.Status != *filter.Status {
+			continue
+		}
+		if filter.Published != nil && item.Published != *filter.Published {
+			continue
+		}
+		if search := strings.ToLower(strings.TrimSpace(filter.Search)); search != "" &&
+			!strings.Contains(strings.ToLower(item.Name), search) &&
+			!strings.Contains(strings.ToLower(item.Slug), search) {
+			continue
+		}
+		items = append(items, *item)
+	}
+	sort.SliceStable(items, func(i, j int) bool { return items[i].Slug < items[j].Slug })
+	return items, len(items), nil
 }
 
 func (r *fakeBusinessRepo) UpdateStatus(ctx context.Context, id uuid.UUID, status business.Status) error {
@@ -267,20 +287,61 @@ func (r *fakeServiceRepo) ListByBusiness(ctx context.Context, businessID uuid.UU
 func (r *fakeServiceRepo) SoftDelete(ctx context.Context, id uuid.UUID) error { return nil }
 
 type fakeStaffRepo struct {
+	mu    sync.Mutex
 	items map[uuid.UUID]*staff.StaffMember
+	// upcoming stands in for the count of future appointments a member holds.
+	upcoming int
 }
 
-func (r *fakeStaffRepo) Create(ctx context.Context, member *staff.StaffMember) error { return nil }
-func (r *fakeStaffRepo) Update(ctx context.Context, member *staff.StaffMember) error { return nil }
+func (r *fakeStaffRepo) Create(ctx context.Context, member *staff.StaffMember) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.items == nil {
+		r.items = map[uuid.UUID]*staff.StaffMember{}
+	}
+	// The partial unique index on (business_id, name) among active members is
+	// what really refuses a repeated default staff member; the fake mirrors it.
+	for _, existing := range r.items {
+		if existing.BusinessID == member.BusinessID && existing.Active &&
+			strings.EqualFold(strings.TrimSpace(existing.Name), strings.TrimSpace(member.Name)) {
+			return apperror.NewDetailed(apperror.Conflict, "STAFF_NAME_TAKEN",
+				"an active staff member with this name already exists", nil)
+		}
+	}
+	copied := *member
+	r.items[member.ID] = &copied
+	return nil
+}
+
+func (r *fakeStaffRepo) Update(ctx context.Context, member *staff.StaffMember) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, ok := r.items[member.ID]; !ok {
+		return apperror.New(apperror.NotFound, "staff not found")
+	}
+	copied := *member
+	r.items[member.ID] = &copied
+	return nil
+}
+
 func (r *fakeStaffRepo) FindByID(ctx context.Context, id uuid.UUID) (*staff.StaffMember, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	member, ok := r.items[id]
 	if !ok {
 		return nil, apperror.New(apperror.NotFound, "staff not found")
 	}
-	return member, nil
+	copied := *member
+	return &copied, nil
+}
+
+func (r *fakeStaffRepo) CountActiveBookings(ctx context.Context, staffID uuid.UUID, from time.Time) (int, error) {
+	return r.upcoming, nil
 }
 
 func (r *fakeStaffRepo) ListByBusiness(ctx context.Context, businessID uuid.UUID, activeOnly bool) ([]staff.StaffMember, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	items := []staff.StaffMember{}
 	for _, item := range r.items {
 		if item.BusinessID == businessID && (!activeOnly || item.Active) {
@@ -302,7 +363,10 @@ type fakeBookingRepo struct {
 	createErr error
 }
 
-func (r *fakeBookingRepo) Create(ctx context.Context, bk *booking.Booking) error {
+// Create mirrors what the database does: the advisory lock serialises writes
+// for one business, then the in-transaction check rejects anything that
+// overlaps once the appointment gap is applied on both sides.
+func (r *fakeBookingRepo) Create(ctx context.Context, bk *booking.Booking, guard booking.Guard) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.createErr != nil {
@@ -317,15 +381,20 @@ func (r *fakeBookingRepo) Create(ctx context.Context, bk *booking.Booking) error
 			}
 		}
 	}
-	// The exclusion constraint rejects an overlapping booking even when two
-	// requests pass their pre-checks at the same time.
+	gap := time.Duration(guard.GapMinutes) * time.Minute
+	windowStart := bk.StartTime.Add(-gap)
+	windowEnd := bk.EndTime.Add(gap)
 	for _, existing := range r.active {
+		if existing.BusinessID != bk.BusinessID || existing.ID == bk.ID {
+			continue
+		}
 		if existing.Status != booking.StatusPending && existing.Status != booking.StatusConfirmed {
 			continue
 		}
-		sameTarget := (bk.StaffID != nil && existing.StaffID != nil && *bk.StaffID == *existing.StaffID) ||
-			(bk.StaffID == nil && existing.StaffID == nil && bk.BusinessID == existing.BusinessID)
-		if sameTarget && existing.StartTime.Before(bk.EndTime) && existing.EndTime.After(bk.StartTime) {
+		// An unassigned booking occupies the business as a whole, on either
+		// side of the comparison.
+		competes := bk.StaffID == nil || existing.StaffID == nil || *existing.StaffID == *bk.StaffID
+		if competes && existing.StartTime.Before(windowEnd) && existing.EndTime.After(windowStart) {
 			return apperror.NewDetailed(apperror.Conflict, "SLOT_UNAVAILABLE", "this time slot is no longer available", nil)
 		}
 	}
@@ -366,14 +435,6 @@ func (r *fakeBookingRepo) UpdateStatus(ctx context.Context, id uuid.UUID, status
 		bk.Status = status
 	}
 	return nil
-}
-
-func (r *fakeBookingRepo) HasStaffConflict(ctx context.Context, staffID uuid.UUID, start, end time.Time, excludeBookingID *uuid.UUID) (bool, error) {
-	return r.conflict, nil
-}
-
-func (r *fakeBookingRepo) HasBusinessConflict(ctx context.Context, businessID uuid.UUID, start, end time.Time, excludeBookingID *uuid.UUID) (bool, error) {
-	return r.conflict, nil
 }
 
 func (r *fakeBookingRepo) ListActiveBetween(ctx context.Context, businessID uuid.UUID, from, to time.Time) ([]booking.Booking, error) {
@@ -672,6 +733,54 @@ func (r *fakeSMSRepo) CancelForBooking(ctx context.Context, bookingID uuid.UUID,
 	return nil
 }
 
+// ApplyReceipt mirrors the repository: it matches on the provider's own
+// message id, so a replayed or unknown callback changes nothing.
+func (r *fakeSMSRepo) ApplyReceipt(ctx context.Context, receipt sms.Receipt) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	matched := false
+	for index := range r.messages {
+		message := &r.messages[index]
+		if message.ProviderMessageID == "" || message.ProviderMessageID != receipt.ProviderMessageID {
+			continue
+		}
+		if receipt.Provider != "" && message.Provider != "" && message.Provider != receipt.Provider {
+			continue
+		}
+		if message.Status == sms.StatusCancelled {
+			continue
+		}
+		message.ProviderStatus = receipt.ProviderStatus
+		switch {
+		case receipt.Delivered:
+			at := receipt.At
+			message.Status = sms.StatusDelivered
+			message.DeliveredAt = &at
+		case receipt.Failed:
+			message.Status = sms.StatusFailed
+			message.LastError = receipt.FailureReason
+		}
+		matched = true
+	}
+	return matched, nil
+}
+
+func (r *fakeSMSRepo) List(ctx context.Context, filter sms.ListFilter) ([]sms.Message, int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	items := []sms.Message{}
+	for _, message := range r.messages {
+		if filter.Status != nil && message.Status != *filter.Status {
+			continue
+		}
+		if filter.Template != nil && message.Template != *filter.Template {
+			continue
+		}
+		items = append(items, message)
+	}
+	return items, len(items), nil
+}
+
 func (r *fakeSMSRepo) ListByBooking(ctx context.Context, bookingID uuid.UUID) ([]sms.Message, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -692,4 +801,429 @@ func (r *fakeSMSRepo) templates() []sms.Template {
 		items = append(items, message.Template)
 	}
 	return items
+}
+
+// ownerActor labels a change made by a business owner. Tests that are not about
+// the audit trail still have to say who acted.
+func ownerActor(id uuid.UUID) Actor {
+	return UserActor(id, user.RoleBusinessOwner, "127.0.0.1")
+}
+
+func adminActor(id uuid.UUID) Actor {
+	return UserActor(id, user.RoleAdmin, "127.0.0.1")
+}
+
+// fakePlanRepo serves the three plans the migration seeds.
+type fakePlanRepo struct {
+	items map[uuid.UUID]*billing.Plan
+}
+
+func newFakePlanRepo(plans ...*billing.Plan) *fakePlanRepo {
+	repo := &fakePlanRepo{items: map[uuid.UUID]*billing.Plan{}}
+	for _, plan := range plans {
+		repo.items[plan.ID] = plan
+	}
+	return repo
+}
+
+func (r *fakePlanRepo) List(ctx context.Context, activeOnly bool) ([]billing.Plan, error) {
+	items := []billing.Plan{}
+	for _, plan := range r.items {
+		if activeOnly && !plan.Active {
+			continue
+		}
+		items = append(items, *plan)
+	}
+	sort.SliceStable(items, func(i, j int) bool { return items[i].SortOrder < items[j].SortOrder })
+	return items, nil
+}
+
+func (r *fakePlanRepo) FindByID(ctx context.Context, id uuid.UUID) (*billing.Plan, error) {
+	plan, ok := r.items[id]
+	if !ok {
+		return nil, apperror.New(apperror.NotFound, "plan not found")
+	}
+	return plan, nil
+}
+
+func (r *fakePlanRepo) FindByCode(ctx context.Context, code string) (*billing.Plan, error) {
+	for _, plan := range r.items {
+		if strings.EqualFold(plan.Code, code) {
+			return plan, nil
+		}
+	}
+	return nil, apperror.New(apperror.NotFound, "plan not found")
+}
+
+// fakePaymentRepo mirrors the once-only status transitions the real table
+// enforces with a conditional UPDATE.
+type fakePaymentRepo struct {
+	mu    sync.Mutex
+	items map[uuid.UUID]*billing.Payment
+}
+
+func newFakePaymentRepo() *fakePaymentRepo {
+	return &fakePaymentRepo{items: map[uuid.UUID]*billing.Payment{}}
+}
+
+func (r *fakePaymentRepo) Create(ctx context.Context, payment *billing.Payment) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, existing := range r.items {
+		if existing.BusinessID == payment.BusinessID && payment.IdempotencyKey != "" &&
+			existing.IdempotencyKey == payment.IdempotencyKey {
+			return apperror.NewDetailed(apperror.Conflict, "IDEMPOTENCY_KEY_IN_USE", "duplicate key", nil)
+		}
+	}
+	copied := *payment
+	r.items[payment.ID] = &copied
+	return nil
+}
+
+func (r *fakePaymentRepo) FindByID(ctx context.Context, id uuid.UUID) (*billing.Payment, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	payment, ok := r.items[id]
+	if !ok {
+		return nil, apperror.New(apperror.NotFound, "payment not found")
+	}
+	copied := *payment
+	return &copied, nil
+}
+
+func (r *fakePaymentRepo) FindByIdempotencyKey(ctx context.Context, businessID uuid.UUID, key string) (*billing.Payment, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, payment := range r.items {
+		if payment.BusinessID == businessID && key != "" && payment.IdempotencyKey == key {
+			copied := *payment
+			return &copied, nil
+		}
+	}
+	return nil, apperror.New(apperror.NotFound, "payment not found")
+}
+
+func (r *fakePaymentRepo) FindByProviderReference(ctx context.Context, provider, reference string) (*billing.Payment, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, payment := range r.items {
+		if payment.Provider == provider && reference != "" && payment.ProviderReference == reference {
+			copied := *payment
+			return &copied, nil
+		}
+	}
+	return nil, apperror.New(apperror.NotFound, "payment not found")
+}
+
+func (r *fakePaymentRepo) SetCheckoutSession(ctx context.Context, id uuid.UUID, session billing.CheckoutSession) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	payment, ok := r.items[id]
+	if !ok {
+		return apperror.New(apperror.NotFound, "payment not found")
+	}
+	payment.ProviderReference = session.Reference
+	payment.RedirectURL = session.RedirectURL
+	return nil
+}
+
+func (r *fakePaymentRepo) MarkSucceeded(ctx context.Context, id uuid.UUID, providerPaymentID string, at time.Time) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	payment, ok := r.items[id]
+	if !ok {
+		return false, apperror.New(apperror.NotFound, "payment not found")
+	}
+	if payment.Status != billing.PaymentPending {
+		return false, nil
+	}
+	stamp := at
+	payment.Status = billing.PaymentSucceeded
+	payment.ProviderPaymentID = providerPaymentID
+	payment.PaidAt = &stamp
+	return true, nil
+}
+
+func (r *fakePaymentRepo) MarkFailed(ctx context.Context, id uuid.UUID, status billing.PaymentStatus, reason string, at time.Time) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	payment, ok := r.items[id]
+	if !ok {
+		return false, apperror.New(apperror.NotFound, "payment not found")
+	}
+	if payment.Status != billing.PaymentPending {
+		return false, nil
+	}
+	payment.Status = status
+	payment.FailureReason = reason
+	return true, nil
+}
+
+func (r *fakePaymentRepo) ListByBusiness(ctx context.Context, businessID uuid.UUID) ([]billing.Payment, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	items := []billing.Payment{}
+	for _, payment := range r.items {
+		if payment.BusinessID == businessID {
+			items = append(items, *payment)
+		}
+	}
+	return items, nil
+}
+
+// fakeSubscriptionRepo mirrors the unique payment_id index, which is what stops
+// a replayed gateway success granting a second term.
+type fakeSubscriptionRepo struct {
+	mu    sync.Mutex
+	items []billing.Subscription
+}
+
+func (r *fakeSubscriptionRepo) Create(ctx context.Context, subscription *billing.Subscription) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if subscription.PaymentID != nil {
+		for _, existing := range r.items {
+			if existing.PaymentID != nil && *existing.PaymentID == *subscription.PaymentID {
+				return apperror.NewDetailed(apperror.Conflict, "SUBSCRIPTION_ALREADY_GRANTED",
+					"this payment has already granted a subscription", nil)
+			}
+		}
+	}
+	r.items = append(r.items, *subscription)
+	return nil
+}
+
+func (r *fakeSubscriptionRepo) FindByID(ctx context.Context, id uuid.UUID) (*billing.Subscription, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for index := range r.items {
+		if r.items[index].ID == id {
+			copied := r.items[index]
+			return &copied, nil
+		}
+	}
+	return nil, apperror.New(apperror.NotFound, "subscription not found")
+}
+
+func (r *fakeSubscriptionRepo) FindActive(ctx context.Context, businessID uuid.UUID, now time.Time) (*billing.Subscription, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var best *billing.Subscription
+	for index := range r.items {
+		item := r.items[index]
+		if item.BusinessID != businessID || !item.Active(now) {
+			continue
+		}
+		if best == nil || item.EndsAt.After(best.EndsAt) {
+			copied := item
+			best = &copied
+		}
+	}
+	if best == nil {
+		return nil, apperror.New(apperror.NotFound, "subscription not found")
+	}
+	return best, nil
+}
+
+func (r *fakeSubscriptionRepo) FindLatestEnd(ctx context.Context, businessID uuid.UUID, now time.Time) (*time.Time, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var latest *time.Time
+	for index := range r.items {
+		item := r.items[index]
+		if item.BusinessID != businessID || item.Status != billing.SubscriptionActive || !item.EndsAt.After(now) {
+			continue
+		}
+		if latest == nil || item.EndsAt.After(*latest) {
+			endsAt := item.EndsAt
+			latest = &endsAt
+		}
+	}
+	return latest, nil
+}
+
+func (r *fakeSubscriptionRepo) FindByPaymentID(ctx context.Context, paymentID uuid.UUID) (*billing.Subscription, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for index := range r.items {
+		if r.items[index].PaymentID != nil && *r.items[index].PaymentID == paymentID {
+			copied := r.items[index]
+			return &copied, nil
+		}
+	}
+	return nil, apperror.New(apperror.NotFound, "subscription not found")
+}
+
+func (r *fakeSubscriptionRepo) ListByBusiness(ctx context.Context, businessID uuid.UUID) ([]billing.Subscription, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	items := []billing.Subscription{}
+	for _, item := range r.items {
+		if item.BusinessID == businessID {
+			items = append(items, item)
+		}
+	}
+	return items, nil
+}
+
+func (r *fakeSubscriptionRepo) ExpireDue(ctx context.Context, now time.Time) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	count := 0
+	for index := range r.items {
+		if r.items[index].Status == billing.SubscriptionActive && !r.items[index].EndsAt.After(now) {
+			r.items[index].Status = billing.SubscriptionExpired
+			count++
+		}
+	}
+	return count, nil
+}
+
+// fakePromoRepo claims an allowance the way the real transaction does: the
+// counter is incremented under the lock before any limit is judged, so two
+// concurrent redemptions of the last use cannot both win.
+type fakePromoRepo struct {
+	mu            sync.Mutex
+	codes         map[string]*billing.PromoCode
+	redemptions   []billing.Redemption
+	subscriptions *fakeSubscriptionRepo
+}
+
+func newFakePromoRepo(subscriptions *fakeSubscriptionRepo, codes ...*billing.PromoCode) *fakePromoRepo {
+	repo := &fakePromoRepo{codes: map[string]*billing.PromoCode{}, subscriptions: subscriptions}
+	for _, code := range codes {
+		repo.codes[strings.ToUpper(code.Code)] = code
+	}
+	return repo
+}
+
+func (r *fakePromoRepo) FindByCode(ctx context.Context, code string) (*billing.PromoCode, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	item, ok := r.codes[strings.ToUpper(strings.TrimSpace(code))]
+	if !ok {
+		return nil, apperror.New(apperror.NotFound, "promo code not found")
+	}
+	copied := *item
+	return &copied, nil
+}
+
+func (r *fakePromoRepo) Redeem(ctx context.Context, code billing.PromoCode, redemption *billing.Redemption, subscription *billing.Subscription) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	stored, ok := r.codes[strings.ToUpper(code.Code)]
+	if !ok {
+		return apperror.New(apperror.NotFound, "promo code not found")
+	}
+	now := redemption.CreatedAt
+	if !stored.Active ||
+		(stored.StartsAt != nil && now.Before(*stored.StartsAt)) ||
+		(stored.ExpiresAt != nil && !now.Before(*stored.ExpiresAt)) ||
+		(stored.MaxRedemptions != nil && stored.RedeemedCount >= *stored.MaxRedemptions) {
+		return apperror.NewDetailed(apperror.Forbidden, billing.CodePromoUsedUp, "this code is no longer redeemable", nil)
+	}
+	stored.RedeemedCount++
+
+	perUser, perBusiness := 0, 0
+	for _, existing := range r.redemptions {
+		if existing.PromoCodeID != stored.ID {
+			continue
+		}
+		if existing.UserID == redemption.UserID {
+			perUser++
+		}
+		if existing.BusinessID == redemption.BusinessID {
+			perBusiness++
+		}
+	}
+	if perUser >= stored.MaxPerUser {
+		stored.RedeemedCount--
+		return apperror.NewDetailed(apperror.Forbidden, billing.CodePromoAlready, "this account has already used this code", nil)
+	}
+	if perBusiness >= stored.MaxPerBusiness {
+		stored.RedeemedCount--
+		return apperror.NewDetailed(apperror.Forbidden, billing.CodePromoAlready, "this business has already used this code", nil)
+	}
+
+	if err := r.subscriptions.Create(ctx, subscription); err != nil {
+		stored.RedeemedCount--
+		return err
+	}
+	redemption.SubscriptionID = &subscription.ID
+	r.redemptions = append(r.redemptions, *redemption)
+	return nil
+}
+
+func (r *fakePromoRepo) CountRedemptionsByUser(ctx context.Context, promoCodeID, userID uuid.UUID) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	count := 0
+	for _, item := range r.redemptions {
+		if item.PromoCodeID == promoCodeID && item.UserID == userID {
+			count++
+		}
+	}
+	return count, nil
+}
+
+func (r *fakePromoRepo) CountRedemptionsByBusiness(ctx context.Context, promoCodeID, businessID uuid.UUID) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	count := 0
+	for _, item := range r.redemptions {
+		if item.PromoCodeID == promoCodeID && item.BusinessID == businessID {
+			count++
+		}
+	}
+	return count, nil
+}
+
+// fakeAuditRepo keeps the trail in memory so a test can assert what was
+// recorded.
+type fakeAuditRepo struct {
+	mu     sync.Mutex
+	events []audit.Event
+}
+
+func (r *fakeAuditRepo) Record(ctx context.Context, event *audit.Event) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.events = append(r.events, *event)
+	return nil
+}
+
+func (r *fakeAuditRepo) List(ctx context.Context, filter audit.ListFilter) ([]audit.Event, int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	items := []audit.Event{}
+	for _, event := range r.events {
+		if filter.BusinessID != nil && (event.BusinessID == nil || *event.BusinessID != *filter.BusinessID) {
+			continue
+		}
+		if filter.Action != nil && event.Action != *filter.Action {
+			continue
+		}
+		items = append(items, event)
+	}
+	return items, len(items), nil
+}
+
+// actions lists what the trail recorded, which is what most assertions need.
+func (r *fakeAuditRepo) actions() []audit.Action {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	items := []audit.Action{}
+	for _, event := range r.events {
+		items = append(items, event.Action)
+	}
+	return items
+}
+
+func (r *fakeAuditRepo) has(action audit.Action) bool {
+	for _, recorded := range r.actions() {
+		if recorded == action {
+			return true
+		}
+	}
+	return false
 }

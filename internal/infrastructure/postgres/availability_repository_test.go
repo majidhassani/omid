@@ -38,14 +38,14 @@ func testPool(t *testing.T) *pgxpool.Pool {
 // seedBusiness creates an owner and an active, published business.
 func seedBusiness(t *testing.T, ctx context.Context, pool *pgxpool.Pool) *business.Business {
 	t.Helper()
-	owner, err := user.New("owner-"+uuid.NewString(), "$2a$10$testhash", "Owner", user.RoleBusinessOwner)
+	owner, err := user.New("owner-"+uuid.NewString(), "$2a$10$testhash", "Owner", user.RoleBusinessOwner, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := NewUserRepository(pool).Create(ctx, owner); err != nil {
 		t.Fatalf("create owner: %v", err)
 	}
-	b, err := business.New(owner.ID, "Test Business", "", "beauty", "Tehran", 35.7, 51.4, "09121234567")
+	b, err := business.New(owner.ID, "Test Business", "", "beauty", "Tehran", 35.7, 51.4, "09121234567", time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -248,7 +248,7 @@ func TestSlugUniquenessIsCaseInsensitive(t *testing.T) {
 
 	// The database constraint is the final authority, and it reports a stable
 	// code the frontend can branch on.
-	duplicate, err := business.New(b.OwnerID, "Duplicate", "", "beauty", "Tehran", 35.7, 51.4, "09121234567")
+	duplicate, err := business.New(b.OwnerID, "Duplicate", "", "beauty", "Tehran", 35.7, 51.4, "09121234567", time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -267,7 +267,7 @@ func TestDatabaseRejectsDoubleBooking(t *testing.T) {
 	ctx := context.Background()
 	b := seedBusiness(t, ctx, pool)
 
-	svc, err := service.New(b.ID, "Haircut", "", 60, 1000)
+	svc, err := service.New(b.ID, "Haircut", "", 60, 1000, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -278,22 +278,22 @@ func TestDatabaseRejectsDoubleBooking(t *testing.T) {
 
 	repo := NewBookingRepository(pool)
 	start := time.Now().UTC().Add(48 * time.Hour).Truncate(time.Hour)
-	first, err := booking.NewGuest(b.ID, svc.ID, nil, start, 60, "Guest One", "+989121234567", "", "token-"+uuid.NewString())
+	first, err := booking.NewGuest(b.ID, svc.ID, nil, start, 60, "Guest One", "+989121234567", "", "token-"+uuid.NewString(), time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := repo.Create(ctx, first); err != nil {
+	if err := repo.Create(ctx, first, booking.Guard{}); err != nil {
 		t.Fatalf("first booking: %v", err)
 	}
 	t.Cleanup(func() { _, _ = pool.Exec(context.Background(), "DELETE FROM bookings WHERE business_id=$1", b.ID) })
 
 	// The second booking overlaps the first, and the exclusion constraint on
 	// the table refuses it.
-	second, err := booking.NewGuest(b.ID, svc.ID, nil, start.Add(30*time.Minute), 60, "Guest Two", "+989121234568", "", "token-"+uuid.NewString())
+	second, err := booking.NewGuest(b.ID, svc.ID, nil, start.Add(30*time.Minute), 60, "Guest Two", "+989121234568", "", "token-"+uuid.NewString(), time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := repo.Create(ctx, second); apperror.CodeOf(err) != "SLOT_UNAVAILABLE" {
+	if err := repo.Create(ctx, second, booking.Guard{}); apperror.CodeOf(err) != "SLOT_UNAVAILABLE" {
 		t.Fatalf("expected SLOT_UNAVAILABLE from the database, got %v", err)
 	}
 }
@@ -305,7 +305,7 @@ func TestIdempotencyKeyIsUniquePerBusiness(t *testing.T) {
 	ctx := context.Background()
 	b := seedBusiness(t, ctx, pool)
 
-	svc, err := service.New(b.ID, "Haircut", "", 60, 1000)
+	svc, err := service.New(b.ID, "Haircut", "", 60, 1000, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -320,11 +320,11 @@ func TestIdempotencyKeyIsUniquePerBusiness(t *testing.T) {
 	repo := NewBookingRepository(pool)
 	key := "manual-" + uuid.NewString()
 	start := time.Now().UTC().Add(72 * time.Hour).Truncate(time.Hour)
-	first, err := booking.NewManual(b.ID, svc.ID, nil, start, 60, "علی رضایی", "+989121234567", "رزرو تلفنی", key)
+	first, err := booking.NewManual(b.ID, svc.ID, nil, start, 60, "علی رضایی", "+989121234567", "رزرو تلفنی", key, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := repo.Create(ctx, first); err != nil {
+	if err := repo.Create(ctx, first, booking.Guard{}); err != nil {
 		t.Fatalf("first manual booking: %v", err)
 	}
 	found, err := repo.FindByIdempotencyKey(ctx, b.ID, key)
@@ -336,11 +336,11 @@ func TestIdempotencyKeyIsUniquePerBusiness(t *testing.T) {
 	}
 
 	// A different time with the same key still cannot create a second booking.
-	second, err := booking.NewManual(b.ID, svc.ID, nil, start.Add(4*time.Hour), 60, "علی رضایی", "+989121234567", "", key)
+	second, err := booking.NewManual(b.ID, svc.ID, nil, start.Add(4*time.Hour), 60, "علی رضایی", "+989121234567", "", key, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := repo.Create(ctx, second); apperror.KindOf(err) != apperror.Conflict {
+	if err := repo.Create(ctx, second, booking.Guard{}); apperror.KindOf(err) != apperror.Conflict {
 		t.Fatalf("expected the unique index to refuse a duplicate key, got %v", err)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/majid/omid-booking/internal/domain/audit"
 	"github.com/majid/omid-booking/internal/domain/booking"
 	"github.com/majid/omid-booking/internal/domain/business"
 	"github.com/majid/omid-booking/internal/domain/common"
@@ -13,6 +14,7 @@ import (
 	"github.com/majid/omid-booking/internal/domain/staff"
 	"github.com/majid/omid-booking/internal/domain/user"
 	"github.com/majid/omid-booking/internal/shared/apperror"
+	"github.com/majid/omid-booking/internal/shared/clock"
 )
 
 // AvailabilityService owns the single source of truth for when a business can
@@ -22,11 +24,12 @@ type AvailabilityService struct {
 	services   service.Repository
 	staff      staff.Repository
 	bookings   booking.Repository
-	now        func() time.Time
+	audit      *AuditService
+	now        clock.Clock
 }
 
 func NewAvailabilityService(businesses business.Repository, services service.Repository, staffRepo staff.Repository, bookings booking.Repository) *AvailabilityService {
-	return &AvailabilityService{businesses: businesses, services: services, staff: staffRepo, bookings: bookings, now: time.Now}
+	return &AvailabilityService{businesses: businesses, services: services, staff: staffRepo, bookings: bookings, now: clock.System}
 }
 
 type Slot struct {
@@ -45,7 +48,11 @@ func (s *AvailabilityService) Get(ctx context.Context, actorID uuid.UUID, actorR
 
 // Replace validates and stores the whole schedule. Validation runs before any
 // write, so an invalid part leaves the stored schedule untouched.
-func (s *AvailabilityService) Replace(ctx context.Context, actorID uuid.UUID, actorRole user.Role, businessID uuid.UUID, input common.Availability) (*common.Availability, error) {
+func (s *AvailabilityService) Replace(ctx context.Context, actor Actor, actorRole user.Role, businessID uuid.UUID, input common.Availability) (*common.Availability, error) {
+	actorID := uuid.Nil
+	if actor.ID != nil {
+		actorID = *actor.ID
+	}
 	b, err := s.requireManager(ctx, actorID, actorRole, businessID)
 	if err != nil {
 		return nil, err
@@ -60,12 +67,22 @@ func (s *AvailabilityService) Replace(ctx context.Context, actorID uuid.UUID, ac
 	if err := s.businesses.ReplaceAvailability(ctx, businessID, *normalized); err != nil {
 		return nil, err
 	}
+	s.audit.Record(ctx, actor, audit.ActionAvailabilityReplaced, audit.EntityBusiness,
+		&businessID, &businessID, map[string]any{
+			"timezone":            normalized.Timezone,
+			"date_override_count": len(normalized.DateOverrides),
+			"blocked_time_count":  len(normalized.BlockedTimes),
+		})
 	return s.businesses.LoadAvailability(ctx, businessID, nil, nil)
 }
 
 // SetDate replaces the settings of one date, including its whole explicit slot
 // list, so the frontend can manage single hours and save them atomically.
-func (s *AvailabilityService) SetDate(ctx context.Context, actorID uuid.UUID, actorRole user.Role, businessID uuid.UUID, date string, override common.DateOverride) (*common.DateOverride, error) {
+func (s *AvailabilityService) SetDate(ctx context.Context, actor Actor, actorRole user.Role, businessID uuid.UUID, date string, override common.DateOverride) (*common.DateOverride, error) {
+	actorID := uuid.Nil
+	if actor.ID != nil {
+		actorID = *actor.ID
+	}
 	if _, err := s.requireManager(ctx, actorID, actorRole, businessID); err != nil {
 		return nil, err
 	}
@@ -81,11 +98,19 @@ func (s *AvailabilityService) SetDate(ctx context.Context, actorID uuid.UUID, ac
 	if err := s.businesses.UpsertDateOverride(ctx, businessID, *normalized); err != nil {
 		return nil, err
 	}
+	s.audit.Record(ctx, actor, audit.ActionAvailabilityDateSet, audit.EntityBusiness,
+		&businessID, &businessID, map[string]any{
+			"date": normalized.Date, "closed": normalized.Closed, "mode": string(normalized.Mode),
+		})
 	return normalized, nil
 }
 
 // DeleteDate removes the exception so the date follows the weekly schedule.
-func (s *AvailabilityService) DeleteDate(ctx context.Context, actorID uuid.UUID, actorRole user.Role, businessID uuid.UUID, date string) error {
+func (s *AvailabilityService) DeleteDate(ctx context.Context, actor Actor, actorRole user.Role, businessID uuid.UUID, date string) error {
+	actorID := uuid.Nil
+	if actor.ID != nil {
+		actorID = *actor.ID
+	}
 	if _, err := s.requireManager(ctx, actorID, actorRole, businessID); err != nil {
 		return err
 	}
@@ -100,6 +125,8 @@ func (s *AvailabilityService) DeleteDate(ctx context.Context, actorID uuid.UUID,
 	if !removed {
 		return apperror.New(apperror.NotFound, "no availability exception exists for this date")
 	}
+	s.audit.Record(ctx, actor, audit.ActionAvailabilityDateCle, audit.EntityBusiness,
+		&businessID, &businessID, map[string]any{"date": parsed.Format(common.DateLayout)})
 	return nil
 }
 
@@ -139,7 +166,7 @@ func (s *AvailabilityService) Slots(ctx context.Context, businessID, serviceID u
 		return nil, err
 	}
 	// Midday keeps the local date stable across any timezone offset.
-	local := s.now().In(loc)
+	local := s.now.Now().In(loc)
 	if strings.TrimSpace(date) != "" {
 		parsed, err := common.ParseDate(date)
 		if err != nil {
@@ -161,7 +188,7 @@ func (s *AvailabilityService) Slots(ctx context.Context, businessID, serviceID u
 	settings := availability.BookingSettings
 	duration := time.Duration(svc.DurationMinutes) * time.Minute
 	gap := time.Duration(settings.AppointmentGapMinutes) * time.Minute
-	now := s.now()
+	now := s.now.Now()
 	earliest := now.Add(time.Duration(settings.MinNoticeMinutes) * time.Minute)
 	latest := now.AddDate(0, 0, settings.BookingHorizonDays)
 

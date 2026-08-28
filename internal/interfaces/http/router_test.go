@@ -62,6 +62,7 @@ func TestCORSAllowsAvailabilityAndIdempotency(t *testing.T) {
 func TestProtectedRoutesRequireAuthentication(t *testing.T) {
 	router := testRouter(t)
 	businessID := "00000000-0000-0000-0000-000000000001"
+	staffID := "00000000-0000-0000-0000-000000000002"
 	cases := []struct {
 		method string
 		path   string
@@ -75,6 +76,20 @@ func TestProtectedRoutesRequireAuthentication(t *testing.T) {
 		{http.MethodPost, "/api/v1/businesses/" + businessID + "/unpublish"},
 		{http.MethodGet, "/api/v1/businesses/slug-availability?slug=hora-beauty"},
 		{http.MethodPost, "/api/v1/auth/logout"},
+		// Commercial access, staff lifecycle, dashboards, and preview links are
+		// all owner-only, so none of them may answer an anonymous request.
+		{http.MethodGet, "/api/v1/businesses/" + businessID + "/subscription"},
+		{http.MethodGet, "/api/v1/businesses/" + businessID + "/stats"},
+		{http.MethodPost, "/api/v1/businesses/" + businessID + "/preview-token"},
+		{http.MethodPatch, "/api/v1/businesses/" + businessID + "/staff/" + staffID},
+		{http.MethodDelete, "/api/v1/businesses/" + businessID + "/staff/" + staffID},
+		{http.MethodPost, "/api/v1/payments/checkout"},
+		{http.MethodGet, "/api/v1/payments/" + businessID},
+		{http.MethodPost, "/api/v1/promo-codes/redeem"},
+		{http.MethodPost, "/api/v1/admin/businesses/" + businessID + "/subscriptions/grant"},
+		{http.MethodGet, "/api/v1/admin/audit-events"},
+		{http.MethodGet, "/api/v1/admin/sms-messages"},
+		{http.MethodGet, "/api/v1/admin/stats"},
 	}
 	for _, testCase := range cases {
 		req := httptest.NewRequest(testCase.method, testCase.path, strings.NewReader("{}"))
@@ -89,13 +104,28 @@ func TestProtectedRoutesRequireAuthentication(t *testing.T) {
 
 // TestPublicRoutesAreReachableWithoutAToken keeps the customer-facing routes
 // open; they fail later for missing data, not for missing credentials.
+//
+// The two webhook endpoints belong here too: the SMS and payment providers call
+// them directly and have no bearer token, so each authenticates its own request
+// instead.
 func TestPublicRoutesAreReachableWithoutAToken(t *testing.T) {
 	router := testRouter(t)
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/public/bookings", strings.NewReader("{}"))
-	req.Header.Set("Content-Type", "application/json")
-	response := httptest.NewRecorder()
-	router.ServeHTTP(response, req)
-	if response.Code == http.StatusUnauthorized {
-		t.Fatal("public booking must not require authentication")
+	paths := []struct {
+		method string
+		path   string
+	}{
+		{http.MethodPost, "/api/v1/public/bookings"},
+		{http.MethodGet, "/api/v1/plans"},
+		{http.MethodPost, "/api/v1/sms/webhook"},
+		{http.MethodPost, "/api/v1/payments/webhook"},
+	}
+	for _, testCase := range paths {
+		req := httptest.NewRequest(testCase.method, testCase.path, strings.NewReader("{}"))
+		req.Header.Set("Content-Type", "application/json")
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, req)
+		if response.Code == http.StatusUnauthorized {
+			t.Fatalf("%s %s must not require a bearer token", testCase.method, testCase.path)
+		}
 	}
 }

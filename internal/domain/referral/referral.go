@@ -21,7 +21,7 @@ type Referral struct {
 	CreatedAt       time.Time `json:"created_at"`
 }
 
-func New(senderUserID, businessID uuid.UUID, receiverName, receiverContact, message, code string) (*Referral, error) {
+func New(senderUserID, businessID uuid.UUID, receiverName, receiverContact, message, code string, now time.Time) (*Referral, error) {
 	if senderUserID == uuid.Nil || businessID == uuid.Nil {
 		return nil, apperror.New(apperror.Invalid, "sender and business ids are required")
 	}
@@ -37,7 +37,7 @@ func New(senderUserID, businessID uuid.UUID, receiverName, receiverContact, mess
 		ReceiverContact: strings.TrimSpace(receiverContact),
 		Message:         strings.TrimSpace(message),
 		ReferralCode:    code,
-		CreatedAt:       time.Now().UTC(),
+		CreatedAt:       now.UTC(),
 	}, nil
 }
 

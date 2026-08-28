@@ -10,19 +10,22 @@ import (
 )
 
 type Service struct {
-	ID              uuid.UUID  `json:"id"`
-	BusinessID      uuid.UUID  `json:"business_id"`
-	Name            string     `json:"name"`
-	Description     string     `json:"description"`
-	DurationMinutes int        `json:"duration_minutes"`
-	PriceRials      int64      `json:"price_rials"`
-	Active          bool       `json:"active"`
-	CreatedAt       time.Time  `json:"created_at"`
-	UpdatedAt       time.Time  `json:"updated_at"`
-	DeletedAt       *time.Time `json:"deleted_at,omitempty"`
+	ID              uuid.UUID `json:"id"`
+	BusinessID      uuid.UUID `json:"business_id"`
+	Name            string    `json:"name"`
+	Description     string    `json:"description"`
+	DurationMinutes int       `json:"duration_minutes"`
+	PriceRials      int64     `json:"price_rials"`
+	Active          bool      `json:"active"`
+	// SortOrder decides the order the public page lists services in. Ties fall
+	// back to the name so the order is always stable.
+	SortOrder int        `json:"sort_order"`
+	CreatedAt time.Time  `json:"created_at"`
+	UpdatedAt time.Time  `json:"updated_at"`
+	DeletedAt *time.Time `json:"deleted_at,omitempty"`
 }
 
-func New(businessID uuid.UUID, name, description string, durationMinutes int, priceRials int64) (*Service, error) {
+func New(businessID uuid.UUID, name, description string, durationMinutes int, priceRials int64, now time.Time) (*Service, error) {
 	if businessID == uuid.Nil {
 		return nil, apperror.New(apperror.Invalid, "business id is required")
 	}
@@ -36,7 +39,7 @@ func New(businessID uuid.UUID, name, description string, durationMinutes int, pr
 	if priceRials < 0 {
 		return nil, apperror.New(apperror.Invalid, "service price cannot be negative")
 	}
-	now := time.Now().UTC()
+	now = now.UTC()
 	return &Service{
 		ID:              uuid.New(),
 		BusinessID:      businessID,

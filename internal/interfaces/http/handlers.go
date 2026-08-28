@@ -196,6 +196,7 @@ type createBusinessRequest struct {
 	Phone            string                  `json:"phone" binding:"max=40"`
 	LogoFileID       *uuid.UUID              `json:"logo_file_id"`
 	ThemeColors      *business.ThemeColors   `json:"theme_colors"`
+	Branding         *business.Branding      `json:"branding"`
 	CoverImageURL    string                  `json:"cover_image_url" binding:"omitempty,url"`
 	GalleryImageURLs []string                `json:"gallery_image_urls"`
 	WorkingHours     []common.WorkingPeriod  `json:"working_hours"`
@@ -226,6 +227,7 @@ func (h handler) createBusiness(c *gin.Context) {
 		Phone:            req.Phone,
 		LogoFileID:       req.LogoFileID,
 		ThemeColors:      req.ThemeColors,
+		Branding:         req.Branding,
 		CoverImageURL:    req.CoverImageURL,
 		GalleryImageURLs: req.GalleryImageURLs,
 		WorkingHours:     req.WorkingHours,
@@ -296,8 +298,12 @@ func (h handler) getBusiness(c *gin.Context) {
 	ok(c, "business details", gin.H{"business": b, "services": services, "staff": staffMembers}, nil)
 }
 
+// getPublicBusiness serves the customer-facing page. A preview_token stands in
+// for publication so an owner can review the page before it goes live; the
+// response marks that mode and reports booking as closed.
 func (h handler) getPublicBusiness(c *gin.Context) {
-	result, err := h.services.Business.GetPublicBusiness(c.Request.Context(), c.Param("slug"))
+	result, err := h.services.Business.GetPublicBusiness(c.Request.Context(),
+		c.Param("slug"), c.Query("preview_token"))
 	if err != nil {
 		fail(c, err)
 		return
@@ -350,6 +356,7 @@ type updateBusinessRequest struct {
 	Phone            *string                 `json:"phone"`
 	LogoFileID       optionalUUID            `json:"logo_file_id"`
 	ThemeColors      *business.ThemeColors   `json:"theme_colors"`
+	Branding         *business.Branding      `json:"branding"`
 	CoverImageURL    *string                 `json:"cover_image_url"`
 	GalleryImageURLs []string                `json:"gallery_image_urls"`
 	WorkingHours     []common.WorkingPeriod  `json:"working_hours"`
@@ -383,6 +390,7 @@ func (h handler) updateBusiness(c *gin.Context) {
 		Phone:            req.Phone,
 		LogoFileID:       application.OptionalUUID{Set: req.LogoFileID.Set, Value: req.LogoFileID.Value},
 		ThemeColors:      req.ThemeColors,
+		Branding:         req.Branding,
 		CoverImageURL:    req.CoverImageURL,
 		GalleryImageURLs: req.GalleryImageURLs,
 		WorkingHours:     req.WorkingHours,
@@ -425,7 +433,7 @@ func (h handler) unpublishBusiness(c *gin.Context) {
 }
 
 func (h handler) setPublished(c *gin.Context, published bool) {
-	actorID, role, okActor := actor(c)
+	actingUser, role, okActor := auditActor(c)
 	if !okActor {
 		return
 	}
@@ -433,7 +441,7 @@ func (h handler) setPublished(c *gin.Context, published bool) {
 	if !okParam {
 		return
 	}
-	b, err := h.services.Business.SetPublished(c.Request.Context(), actorID, role, businessID, published)
+	b, err := h.services.Business.SetPublished(c.Request.Context(), actingUser, role, businessID, published)
 	if err != nil {
 		fail(c, err)
 		return
@@ -446,6 +454,7 @@ func (h handler) setPublished(c *gin.Context, published bool) {
 }
 
 type createServiceRequest struct {
+	SortOrder       *int   `json:"sort_order" binding:"omitempty,min=0,max=10000"`
 	Name            string `json:"name" binding:"required,max=160"`
 	Description     string `json:"description" binding:"max=1000"`
 	DurationMinutes int    `json:"duration_minutes" binding:"required,min=5,max=1440"`
@@ -472,6 +481,7 @@ func (h handler) createService(c *gin.Context) {
 		DurationMinutes: req.DurationMinutes,
 		PriceRials:      req.PriceRials,
 		Active:          req.Active,
+		SortOrder:       req.SortOrder,
 	})
 	if err != nil {
 		fail(c, err)
@@ -481,6 +491,7 @@ func (h handler) createService(c *gin.Context) {
 }
 
 type updateServiceRequest struct {
+	SortOrder       *int    `json:"sort_order" binding:"omitempty,min=0,max=10000"`
 	Name            *string `json:"name"`
 	Description     *string `json:"description"`
 	DurationMinutes *int    `json:"duration_minutes"`
@@ -506,7 +517,8 @@ func (h handler) updateService(c *gin.Context) {
 		return
 	}
 	item, err := h.services.Business.UpdateService(c.Request.Context(), actorID, role, businessID, serviceID, application.UpdateServiceInput{
-		Name: req.Name, Description: req.Description, DurationMinutes: req.DurationMinutes, PriceRials: req.PriceRials, Active: req.Active,
+		Name: req.Name, Description: req.Description, DurationMinutes: req.DurationMinutes,
+		PriceRials: req.PriceRials, Active: req.Active, SortOrder: req.SortOrder,
 	})
 	if err != nil {
 		fail(c, err)
@@ -681,7 +693,7 @@ type manualBookingRequest struct {
 // person. Repeating the request with the same Idempotency-Key returns the
 // booking that was already created instead of making a second one.
 func (h handler) createManualBooking(c *gin.Context) {
-	actorID, role, okActor := actor(c)
+	actingUser, role, okActor := auditActor(c)
 	if !okActor {
 		return
 	}
@@ -693,7 +705,7 @@ func (h handler) createManualBooking(c *gin.Context) {
 	if !bind(c, &req) {
 		return
 	}
-	bk, replayed, err := h.services.Booking.CreateManualBooking(c.Request.Context(), actorID, role, businessID, application.CreateBookingInput{
+	bk, replayed, err := h.services.Booking.CreateManualBooking(c.Request.Context(), actingUser, role, businessID, application.CreateBookingInput{
 		BusinessID:     businessID,
 		ServiceID:      req.ServiceID,
 		StaffID:        req.StaffID,
@@ -828,7 +840,7 @@ type updateBookingStatusRequest struct {
 }
 
 func (h handler) updateBusinessBookingStatus(c *gin.Context) {
-	actorID, role, okActor := actor(c)
+	actingUser, role, okActor := auditActor(c)
 	if !okActor {
 		return
 	}
@@ -844,7 +856,7 @@ func (h handler) updateBusinessBookingStatus(c *gin.Context) {
 	if !bind(c, &req) {
 		return
 	}
-	bk, err := h.services.Booking.UpdateBusinessBookingStatus(c.Request.Context(), actorID, role, businessID, bookingID, req.Status)
+	bk, err := h.services.Booking.UpdateBusinessBookingStatus(c.Request.Context(), actingUser, role, businessID, bookingID, req.Status)
 	if err != nil {
 		fail(c, err)
 		return
@@ -992,27 +1004,34 @@ func (h handler) createReferral(c *gin.Context) {
 	created(c, "referral created", ref)
 }
 
+// Every admin listing takes the same shape: q for free text, typed filters,
+// sort as "column:direction", and page/per_page. One frontend table component
+// can drive all of them.
+
 func (h handler) adminListUsers(c *gin.Context) {
 	_, role, okActor := actor(c)
 	if !okActor {
 		return
 	}
-	p := page(c)
-	var roleFilter *user.Role
+	filter := user.ListFilter{
+		Search:     c.Query("q"),
+		Sort:       c.Query("sort"),
+		Pagination: page(c),
+	}
 	if raw := strings.TrimSpace(c.Query("role")); raw != "" {
 		parsed, err := user.ParseRole(raw)
 		if err != nil {
 			fail(c, err)
 			return
 		}
-		roleFilter = &parsed
+		filter.Role = &parsed
 	}
-	items, total, err := h.services.Admin.ListUsers(c.Request.Context(), role, p, roleFilter)
+	items, total, err := h.services.Admin.ListUsers(c.Request.Context(), role, filter)
 	if err != nil {
 		fail(c, err)
 		return
 	}
-	ok(c, "users", gin.H{"items": items}, p.Meta(total))
+	ok(c, "users", gin.H{"items": items}, filter.Pagination.Meta(total))
 }
 
 func (h handler) adminListBusinesses(c *gin.Context) {
@@ -1020,13 +1039,32 @@ func (h handler) adminListBusinesses(c *gin.Context) {
 	if !okActor {
 		return
 	}
-	p := page(c)
-	items, total, err := h.services.Admin.ListBusinesses(c.Request.Context(), role, p)
+	filter := business.AdminFilter{
+		Search:     c.Query("q"),
+		Category:   c.Query("category"),
+		Sort:       c.Query("sort"),
+		Pagination: page(c),
+	}
+	if raw := strings.ToUpper(strings.TrimSpace(c.Query("status"))); raw != "" {
+		status := business.Status(raw)
+		if !status.Valid() {
+			fail(c, apperror.NewField("status", "status must be PENDING, ACTIVE, or INACTIVE"))
+			return
+		}
+		filter.Status = &status
+	}
+	published, okPublished := optionalBool(c, "published")
+	if !okPublished {
+		return
+	}
+	filter.Published = published
+
+	items, total, err := h.services.Admin.ListBusinesses(c.Request.Context(), role, filter)
 	if err != nil {
 		fail(c, err)
 		return
 	}
-	ok(c, "businesses", gin.H{"items": items}, p.Meta(total))
+	ok(c, "businesses", gin.H{"items": items}, filter.Pagination.Meta(total))
 }
 
 type setBusinessStatusRequest struct {
@@ -1034,7 +1072,7 @@ type setBusinessStatusRequest struct {
 }
 
 func (h handler) adminSetBusinessStatus(c *gin.Context) {
-	_, role, okActor := actor(c)
+	actingUser, role, okActor := auditActor(c)
 	if !okActor {
 		return
 	}
@@ -1046,7 +1084,7 @@ func (h handler) adminSetBusinessStatus(c *gin.Context) {
 	if !bind(c, &req) {
 		return
 	}
-	if err := h.services.Admin.SetBusinessStatus(c.Request.Context(), role, businessID, req.Status); err != nil {
+	if err := h.services.Admin.SetBusinessStatus(c.Request.Context(), actingUser, role, businessID, req.Status); err != nil {
 		fail(c, err)
 		return
 	}
@@ -1062,13 +1100,37 @@ func (h handler) adminListBookings(c *gin.Context) {
 	if !okRange {
 		return
 	}
-	p := page(c)
-	items, total, err := h.services.Admin.ListBookings(c.Request.Context(), role, from, to, p)
+	filter := booking.ListFilter{
+		From: from, To: to,
+		Search:     c.Query("q"),
+		Sort:       c.Query("sort"),
+		Pagination: page(c),
+	}
+	if raw := strings.ToUpper(strings.TrimSpace(c.Query("status"))); raw != "" {
+		status := booking.Status(raw)
+		if !status.Valid() {
+			fail(c, apperror.NewField("status", "unknown booking status"))
+			return
+		}
+		filter.Status = &status
+	}
+	if raw := strings.ToUpper(strings.TrimSpace(c.Query("source"))); raw != "" {
+		source := booking.Source(raw)
+		filter.Source = &source
+	}
+	if raw := strings.TrimSpace(c.Query("business_id")); raw != "" {
+		businessID, okQuery := uuidQuery(c, "business_id", true)
+		if !okQuery {
+			return
+		}
+		filter.BusinessID = &businessID
+	}
+	items, total, err := h.services.Admin.ListBookings(c.Request.Context(), role, filter)
 	if err != nil {
 		fail(c, err)
 		return
 	}
-	ok(c, "bookings", gin.H{"items": items}, p.Meta(total))
+	ok(c, "bookings", gin.H{"items": items}, filter.Pagination.Meta(total))
 }
 
 func (h handler) adminListReviews(c *gin.Context) {
@@ -1076,13 +1138,40 @@ func (h handler) adminListReviews(c *gin.Context) {
 	if !okActor {
 		return
 	}
-	p := page(c)
-	items, total, err := h.services.Admin.ListReviews(c.Request.Context(), role, p)
+	filter := review.ListFilter{
+		Search:     c.Query("q"),
+		Sort:       c.Query("sort"),
+		Pagination: page(c),
+	}
+	if raw := strings.ToUpper(strings.TrimSpace(c.Query("status"))); raw != "" {
+		status := review.Status(raw)
+		if status != review.StatusVisible && status != review.StatusHidden {
+			fail(c, apperror.NewField("status", "status must be VISIBLE or HIDDEN"))
+			return
+		}
+		filter.Status = &status
+	}
+	if raw := strings.TrimSpace(c.Query("min_rating")); raw != "" {
+		value, err := strconv.Atoi(raw)
+		if err != nil || value < 1 || value > 5 {
+			fail(c, apperror.NewField("min_rating", "min_rating must be between 1 and 5"))
+			return
+		}
+		filter.MinRating = &value
+	}
+	if raw := strings.TrimSpace(c.Query("business_id")); raw != "" {
+		businessID, okQuery := uuidQuery(c, "business_id", true)
+		if !okQuery {
+			return
+		}
+		filter.BusinessID = &businessID
+	}
+	items, total, err := h.services.Admin.ListReviews(c.Request.Context(), role, filter)
 	if err != nil {
 		fail(c, err)
 		return
 	}
-	ok(c, "reviews", gin.H{"items": items}, p.Meta(total))
+	ok(c, "reviews", gin.H{"items": items}, filter.Pagination.Meta(total))
 }
 
 type setReviewStatusRequest struct {
@@ -1090,7 +1179,7 @@ type setReviewStatusRequest struct {
 }
 
 func (h handler) adminSetReviewStatus(c *gin.Context) {
-	_, role, okActor := actor(c)
+	actingUser, role, okActor := auditActor(c)
 	if !okActor {
 		return
 	}
@@ -1102,11 +1191,25 @@ func (h handler) adminSetReviewStatus(c *gin.Context) {
 	if !bind(c, &req) {
 		return
 	}
-	if err := h.services.Admin.SetReviewStatus(c.Request.Context(), role, reviewID, req.Status); err != nil {
+	if err := h.services.Admin.SetReviewStatus(c.Request.Context(), actingUser, role, reviewID, req.Status); err != nil {
 		fail(c, err)
 		return
 	}
 	noContent(c, "review status updated")
+}
+
+// optionalBool reads a tri-state query flag: absent, true, or false.
+func optionalBool(c *gin.Context, name string) (*bool, bool) {
+	raw := strings.TrimSpace(c.Query(name))
+	if raw == "" {
+		return nil, true
+	}
+	value, err := strconv.ParseBool(raw)
+	if err != nil {
+		fail(c, apperror.NewField(name, name+" must be true or false"))
+		return nil, false
+	}
+	return &value, true
 }
 
 func (h handler) listNotifications(c *gin.Context) {
@@ -1251,6 +1354,16 @@ func actor(c *gin.Context) (uuid.UUID, user.Role, bool) {
 		return uuid.Nil, "", false
 	}
 	return id, role, true
+}
+
+// auditActor labels a change with the signed-in account and the address it came
+// from, which is what the audit trail records alongside the change itself.
+func auditActor(c *gin.Context) (application.Actor, user.Role, bool) {
+	id, role, okActor := actor(c)
+	if !okActor {
+		return application.Actor{}, "", false
+	}
+	return application.UserActor(id, role, c.ClientIP()), role, true
 }
 
 func uuidParam(c *gin.Context, name string) (uuid.UUID, bool) {

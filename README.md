@@ -7,15 +7,21 @@ Production-minded Go backend for a smart local service booking marketplace. It c
 The project follows a clean DDD-style layout:
 
 - `cmd/api`: service entrypoint and dependency wiring.
-- `internal/domain`: framework-free entities, repository contracts, and domain policies.
-- `internal/application`: use cases such as auth, booking creation, review eligibility, favorites, referrals, and admin workflows.
-- `internal/infrastructure`: PostgreSQL repositories, JWT, and bcrypt implementations.
+- `internal/domain`: framework-free entities, repository contracts, and domain policies. Commercial access lives in its own bounded context under `internal/domain/billing` (plans, payments, subscriptions, promo codes), with `internal/domain/audit` and `internal/domain/stats` alongside it.
+- `internal/application`: use cases such as auth, availability, booking creation, staff lifecycle, subscriptions and payments, the audit trail, dashboards, and admin workflows.
+- `internal/infrastructure`: PostgreSQL repositories, JWT and bcrypt, the SMS provider adapters (`internal/infrastructure/sms`), and the payment gateway adapters (`internal/infrastructure/payment`).
 - `internal/interfaces/http`: Gin routes, handlers, middleware, validation, and response envelopes.
-- `internal/shared`: config, logging, pagination, and application errors.
+- `internal/shared`: config, logging, pagination, the injectable clock, and application errors.
 - `migrations`: schema and seed data.
 - `docs`: OpenAPI documentation.
 
 HTTP handlers only parse requests and call application services. Business rules stay in domain/application code, and PostgreSQL persistence is implemented behind repository interfaces.
+
+Time is injected rather than read from the wall clock. Domain constructors take
+an explicit instant and application services hold a `clock.Clock`, so a test can
+pin "now" for a whole request path and behaviour never depends on the calendar
+date the suite happens to run on. Production leaves the clock unset, which means
+`time.Now`.
 
 ## Run With Docker
 
@@ -75,8 +81,17 @@ make swagger
 - `UPLOAD_DIR`: persistent image storage directory.
 - `OTP_CODE_LENGTH`, `OTP_TTL`: verification code size and lifetime.
 - `OTP_EXPOSE_CODE`: returns the generated code as `data.debug_code` so the flow can be exercised without an SMS provider. Forced off when `APP_ENV=production`.
-- `SMS_PROVIDER`: outbound SMS vendor. `log` only records what it would have sent and is refused in production.
+- `SMS_PROVIDER`: outbound SMS vendor, `kavenegar` or `log`. `log` only records what it would have sent and the process refuses to start with it in production.
+- `SMS_KAVENEGAR_API_KEY`: Kavenegar API key. Required when `SMS_PROVIDER=kavenegar`.
+- `SMS_KAVENEGAR_SENDER`: originating line. Leave empty to use the account default.
+- `SMS_KAVENEGAR_BASE_URL`: override the API host, for a sandbox or an on-premise gateway.
+- `SMS_WEBHOOK_SECRET`: authenticates provider delivery callbacks. `/api/v1/sms/webhook` refuses everything until it is set.
 - `SMS_MAX_ATTEMPTS`, `SMS_POLL_INTERVAL`: retry budget and how often the outbox is drained.
+- `PAYMENT_PROVIDER`: checkout gateway, `zarinpal` or `sandbox`. The sandbox settles nothing and the process refuses to start with it in production.
+- `PAYMENT_ZARINPAL_MERCHANT_ID`: Zarinpal merchant id. Required when `PAYMENT_PROVIDER=zarinpal`.
+- `PAYMENT_ZARINPAL_BASE_URL`: override the API host, for the Zarinpal sandbox.
+- `PAYMENT_CALLBACK_URL`: where the gateway returns the customer. Defaults to `PUBLIC_BASE_URL` + `/api/v1/payments/webhook`. It is server owned, so a client can never redirect a payment elsewhere.
+- `PAYMENT_WEBHOOK_SECRET`: authenticates gateway notifications. `/api/v1/payments/webhook` refuses everything until it is set.
 
 ## Seed Users
 
@@ -192,7 +207,9 @@ curl -X POST http://localhost:8080/api/v1/businesses/$BUSINESS_ID/publish \
 ```
 
 The slug check is advisory for the wizard; the unique index decides, and create
-and update can still return `SLUG_TAKEN`.
+and update can still return `SLUG_TAKEN`. Publishing also needs an active
+subscription — see [Subscriptions and Payments](#subscriptions-and-payments) —
+and returns `403 SUBSCRIPTION_REQUIRED` without one.
 
 ## Logo and Theme Colours
 
@@ -265,10 +282,22 @@ it is stored. The response carries a tracking token used by the public view and
 cancel endpoints. Service prices are integer Iranian rials in `price_rials`.
 
 Double booking is prevented by the schema, not only by a check before the
-insert. `bookings` carries GiST exclusion constraints on the staff member and,
-for businesses without staff, on the business itself, and inserts run in a
-serializable transaction. Two concurrent requests for the same slot therefore
-cannot both succeed; the loser gets `SLOT_UNAVAILABLE`.
+insert. Three things stack up:
+
+- Every booking write takes a transaction advisory lock on its business, so two
+  requests for the same business queue behind each other and the in-transaction
+  conflict check is decisive.
+- A `BEFORE INSERT` trigger reads the business's own `appointment_gap_minutes`
+  and rejects any active booking that stands in the way. It treats a booking
+  with no staff member as occupying the business as a whole, which the exclusion
+  constraints cannot express on their own: one of them only compares
+  staff-assigned rows and the other only unassigned ones.
+- The GiST exclusion constraints on the staff member and on the business remain
+  as the backstop, and inserts run under serializable isolation.
+
+Two concurrent requests for the same slot therefore cannot both succeed, the
+appointment gap holds under concurrency as well as in a quiet pre-check, and the
+loser always gets `409 SLOT_UNAVAILABLE`.
 
 ## Outbound SMS
 
@@ -287,11 +316,254 @@ the customer, a cancellation notice, and an optional reminder controlled by
 `booking_settings.reminder_minutes_before`. Cancelling an appointment cancels its
 pending reminder.
 
-Adding a vendor means implementing `sms.Provider` (`Name` and `Send`) in
+### Configuring Kavenegar
+
+Kavenegar is a domestic Iranian gateway, so it reaches MCI, Irancell, and
+Rightel numbers without an international route.
+
+```bash
+SMS_PROVIDER=kavenegar
+SMS_KAVENEGAR_API_KEY=your-api-key
+SMS_KAVENEGAR_SENDER=10004346         # optional; empty uses the account default
+SMS_WEBHOOK_SECRET=a-long-random-secret
+```
+
+The stored `+98…` number is converted to the domestic `09…` form before it is
+sent, and the message body travels as form data rather than in a query string,
+so a verification code never lands in an access log. Nothing logs a message
+body; only its length and a masked recipient are recorded.
+
+Point the Kavenegar delivery callback at:
+
+```
+https://your-host/api/v1/sms/webhook?token=<SMS_WEBHOOK_SECRET>
+```
+
+The endpoint authenticates the request itself: an HMAC-SHA256 of the raw body in
+`X-Signature` is preferred, and the shared secret in `token` is accepted because
+Kavenegar does not sign its callbacks. It stays closed until `SMS_WEBHOOK_SECRET`
+is set. Applying a report is idempotent — it matches on the provider's own
+message id and re-states a terminal status — so a retried callback is harmless
+and a report naming a message this system never sent changes nothing.
+
+Admins can inspect the outbox over the API instead of over SQL:
+
+```bash
+curl "http://localhost:8080/api/v1/admin/sms-messages?status=FAILED" \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+```
+
+Adding another vendor means implementing `sms.Provider` (`Name` and `Send`) in
 `internal/infrastructure/sms` and wiring it into `selectSMSProvider` in
-[cmd/api/main.go](cmd/api/main.go); no caller changes. Until one is configured,
-`SMS_PROVIDER=log` records what would have been sent, and production refuses it
-so messages fail visibly in the outbox rather than disappearing.
+[cmd/api/main.go](cmd/api/main.go); no caller changes. Implementing
+`sms.ReceiptDecoder` as well gives that vendor delivery callbacks too. In
+development `SMS_PROVIDER=log` records what would have been sent; production
+refuses to start with it, so a live deployment can never silently "send" through
+a mock.
+
+
+## Subscriptions and Payments
+
+Publishing a page and taking public bookings are paid features. Both check for
+an active subscription and refuse with the stable code `SUBSCRIPTION_REQUIRED`
+when there is none. Unpublishing never checks, so a business whose term lapsed
+can still take its page down.
+
+Plans are server owned. The price list is public:
+
+```bash
+curl http://localhost:8080/api/v1/plans
+```
+
+```json
+{
+  "success": true,
+  "message": "plans",
+  "data": [
+    { "code": "MONTHLY",   "price_rials": 4900000,  "currency": "IRR", "duration_days": 30 },
+    { "code": "QUARTERLY", "price_rials": 13500000, "currency": "IRR", "duration_days": 90 },
+    { "code": "YEARLY",    "price_rials": 49000000, "currency": "IRR", "duration_days": 365 }
+  ]
+}
+```
+
+A checkout names a plan and nothing else. The amount, currency, and term are
+copied from the plan record, so a client cannot buy a year for the price of a
+month:
+
+```bash
+curl -X POST http://localhost:8080/api/v1/payments/checkout \
+  -H "Authorization: Bearer $OWNER_TOKEN" \
+  -H 'Idempotency-Key: checkout-1' \
+  -H 'Content-Type: application/json' \
+  -d '{"business_id":"'$BUSINESS_ID'","plan_code":"QUARTERLY"}'
+```
+
+The reply carries a `redirect_url`. Repeating the request with the same
+`Idempotency-Key` returns the checkout that was already started rather than
+charging twice.
+
+### Configuring Zarinpal
+
+```bash
+PAYMENT_PROVIDER=zarinpal
+PAYMENT_ZARINPAL_MERCHANT_ID=your-merchant-id
+PUBLIC_BASE_URL=https://your-host
+PAYMENT_WEBHOOK_SECRET=a-long-random-secret
+```
+
+Register this callback with the gateway:
+
+```
+https://your-host/api/v1/payments/webhook?token=<PAYMENT_WEBHOOK_SECRET>
+```
+
+The notification only says which authority to look at; it never decides the
+outcome. The adapter verifies the request, then asks Zarinpal itself what
+happened, and that verification is what settles the payment and reports the
+amount. A notification whose amount disagrees with what was charged is refused
+with `PAYMENT_AMOUNT_MISMATCH`.
+
+Settling is idempotent twice over: the payment leaves `PENDING` only once,
+because the update is conditional on it still being pending, and `subscriptions`
+carries a unique index on `payment_id`, so even a lost race cannot grant a
+second term. A replayed success reports the subscription the first delivery
+granted and returns `applied: false`.
+
+In development `PAYMENT_PROVIDER=sandbox` settles nothing and points its
+`redirect_url` straight back at the callback, so a whole checkout can be
+completed by following one link. Production refuses to start with it.
+
+### Promo codes and admin grants
+
+A promo code grants a term without a payment. Expiry, overall usage cap,
+per-user cap, and per-business cap are all checked and claimed inside one
+transaction, so two concurrent redemptions of the last remaining use cannot both
+succeed:
+
+```bash
+curl -X POST http://localhost:8080/api/v1/promo-codes/redeem \
+  -H "Authorization: Bearer $OWNER_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"business_id":"'$BUSINESS_ID'","code":"WELCOME90"}'
+```
+
+An admin can hand out a fixed term directly, which is how a 90 day trial is
+issued:
+
+```bash
+curl -X POST http://localhost:8080/api/v1/admin/businesses/$BUSINESS_ID/subscriptions/grant \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"duration_days":90,"reason":"دوره آزمایشی سه‌ماهه"}'
+```
+
+Every grant, payment, and redemption extends whatever term the business already
+holds rather than replacing it, so paid-for days are never thrown away. The
+owner reads the current state at
+`GET /api/v1/businesses/{business_id}/subscription`.
+
+Promo codes are seeded operationally rather than through the API. Insert one
+directly:
+
+```sql
+INSERT INTO promo_codes (code, duration_days, max_redemptions, max_per_user, max_per_business, expires_at)
+VALUES ('WELCOME90', 90, 500, 1, 1, now() + interval '90 days');
+```
+
+## Staff Management
+
+```bash
+curl -X PATCH http://localhost:8080/api/v1/businesses/$BUSINESS_ID/staff/$STAFF_ID \
+  -H "Authorization: Bearer $OWNER_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"name":"سارا محمدی","assigned_service_ids":["'$SERVICE_ID'"],
+       "weekly_hours":[{"weekday":6,"periods":[{"open":"10:00","close":"14:00"}]}]}'
+
+curl -X DELETE http://localhost:8080/api/v1/businesses/$BUSINESS_ID/staff/$STAFF_ID \
+  -H "Authorization: Bearer $OWNER_TOKEN"
+```
+
+`DELETE` archives rather than deletes. The member's record and every booking
+that names them survive untouched; they simply stop appearing on the public page
+and in newly generated slots. The reply reports how many future appointments
+they still hold — those are deliberately left alone, because rehoming or
+cancelling somebody else's booking is the owner's decision, not a side effect of
+tidying the roster. `PATCH` with `"active": true` puts them back.
+
+`weekly_hours` on a member is their own schedule and is applied when their slots
+are generated. A partial unique index refuses a second *active* member with the
+same name in one business, which is what an accidentally repeated "default
+staff" looks like; the code is `STAFF_NAME_TAKEN`.
+
+## Dashboards and the Audit Trail
+
+```bash
+curl "http://localhost:8080/api/v1/businesses/$BUSINESS_ID/stats?from=2026-07-01&to=2026-08-01" \
+  -H "Authorization: Bearer $OWNER_TOKEN"
+
+curl http://localhost:8080/api/v1/admin/stats -H "Authorization: Bearer $ADMIN_TOKEN"
+```
+
+Both aggregate in SQL rather than by paging rows into memory. Without a range
+they report the last 30 days; a range longer than a year is refused.
+`revenue_rials` is the list price of the completed appointments in the range and
+is an indication rather than an accounting figure.
+
+The audit trail is append-only and records availability edits, booking status
+changes, the publish lifecycle, staff changes, admin actions, and every
+financial and entitlement action:
+
+```bash
+curl "http://localhost:8080/api/v1/admin/audit-events?action=SUBSCRIPTION_GRANTED" \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+```
+
+Every admin listing takes the same shape — `q` for free text, typed filters,
+`sort` as `column:direction`, and `page`/`per_page` — so one frontend table
+component can drive all of them. Only the columns a listing declares are
+sortable; an unknown value falls back to the default rather than failing the
+request.
+
+## Branding, Ordering, and Previews
+
+`branding` carries the public page's copy and its social links as one structured
+document. Links must be absolute `http` or `https` addresses, and platform keys
+are normalized to lowercase and must be unique:
+
+```json
+{
+  "branding": {
+    "tagline": "زیبایی در آرامش",
+    "about": "سالن تخصصی رنگ و مراقبت مو",
+    "social_links": [
+      { "platform": "instagram", "url": "https://instagram.com/hora" },
+      { "platform": "telegram",  "url": "https://t.me/hora" }
+    ]
+  }
+}
+```
+
+Services carry a `sort_order` that decides the order the public page lists them
+in, with the name breaking ties.
+
+An owner can look at an unpublished page exactly as a customer would:
+
+```bash
+TOKEN=$(curl -s -X POST http://localhost:8080/api/v1/businesses/$BUSINESS_ID/preview-token \
+  -H "Authorization: Bearer $OWNER_TOKEN" | jq -r '.data.token')
+
+curl "http://localhost:8080/api/v1/public/businesses/hora-beauty?preview_token=$TOKEN"
+```
+
+The token is signed rather than stored, is bound to one business, and expires in
+30 minutes. Preview is read-only: the response carries `preview: true` and
+reports booking as closed, and public booking itself ignores the token entirely.
+
+## Customer Cancellation
+
+`booking_settings.cancellation_deadline_hours` is enforced on the server, not
+only by hiding a button. Once the window has closed the public cancel endpoint
+returns `403` with `CANCELLATION_DEADLINE_PASSED` and reports the deadline it
+applied. Zero means the customer may cancel right up to the appointment, and the
+owner can cancel at any time.
 
 ## Tests
 
@@ -311,8 +583,13 @@ TEST_DATABASE_URL='postgres://booking:booking@localhost:5432/booking?sslmode=dis
 - Images are stored on local disk under `UPLOAD_DIR` (the `uploads_data` Docker
   volume). Replace this with object storage before scaling horizontally. Files
   replaced as a logo are left in place; unused-file cleanup is not implemented.
-- Subscriptions, payments, and promo codes are not implemented, so
-  `SUBSCRIPTION_REQUIRED` is never returned and publishing is gated only on
-  owner publish plus admin approval.
-- Staff update and delete endpoints, and the P2 items (aggregate statistics,
-  audit log, cancellation deadlines, service ordering), are not implemented.
+- Promo codes are created operationally with SQL. There is no admin API for
+  minting them, because the shape of that console is a product decision rather
+  than something to guess at; the schema, the limits, and the redemption path
+  are all in place for one to sit on top of.
+- Subscriptions never renew themselves. A lapsed term simply stops satisfying
+  the entitlement gate, and the owner buys another. Recurring billing needs a
+  gateway that supports it and a product decision about dunning.
+- `revenue_rials` on the owner dashboard is the list price of completed
+  appointments. It knows nothing about discounts, tips, or money settled outside
+  the system, and is not an accounting figure.

@@ -4,9 +4,9 @@ import (
 	"context"
 	"regexp"
 	"strings"
-	"time"
 
 	"github.com/google/uuid"
+	"github.com/majid/omid-booking/internal/domain/audit"
 	"github.com/majid/omid-booking/internal/domain/business"
 	"github.com/majid/omid-booking/internal/domain/common"
 	"github.com/majid/omid-booking/internal/domain/file"
@@ -14,6 +14,7 @@ import (
 	"github.com/majid/omid-booking/internal/domain/staff"
 	"github.com/majid/omid-booking/internal/domain/user"
 	"github.com/majid/omid-booking/internal/shared/apperror"
+	"github.com/majid/omid-booking/internal/shared/clock"
 )
 
 type BusinessService struct {
@@ -22,7 +23,15 @@ type BusinessService struct {
 	staff        staff.Repository
 	files        file.Repository
 	availability *AvailabilityService
-	now          func() time.Time
+	// entitlements gates publishing and the public page on commercial access.
+	// It is always wired by NewServices; a nil value only occurs in narrow
+	// unit tests that are not about subscriptions.
+	entitlements Entitlements
+	// preview signs the short-lived links that let an owner look at an
+	// unpublished page. It is always wired by NewServices.
+	preview *PreviewSigner
+	audit   *AuditService
+	now     clock.Clock
 }
 
 func NewBusinessService(businesses business.Repository, services service.Repository, staffRepo staff.Repository, files file.Repository, availability *AvailabilityService) *BusinessService {
@@ -32,7 +41,7 @@ func NewBusinessService(businesses business.Repository, services service.Reposit
 		staff:        staffRepo,
 		files:        files,
 		availability: availability,
-		now:          time.Now,
+		now:          clock.System,
 	}
 }
 
@@ -55,6 +64,7 @@ type CreateBusinessInput struct {
 	Phone            string
 	LogoFileID       *uuid.UUID
 	ThemeColors      *business.ThemeColors
+	Branding         *business.Branding
 	CoverImageURL    string
 	GalleryImageURLs []string
 	WorkingHours     []common.WorkingPeriod
@@ -75,6 +85,7 @@ type UpdateBusinessInput struct {
 	Phone            *string
 	LogoFileID       OptionalUUID
 	ThemeColors      *business.ThemeColors
+	Branding         *business.Branding
 	CoverImageURL    *string
 	GalleryImageURLs []string
 	WorkingHours     []common.WorkingPeriod
@@ -90,6 +101,7 @@ type CreateServiceInput struct {
 	DurationMinutes int
 	PriceRials      int64
 	Active          *bool
+	SortOrder       *int
 }
 
 type UpdateServiceInput struct {
@@ -98,6 +110,7 @@ type UpdateServiceInput struct {
 	DurationMinutes *int
 	PriceRials      *int64
 	Active          *bool
+	SortOrder       *int
 }
 
 type CreateStaffInput struct {
@@ -117,7 +130,7 @@ func (s *BusinessService) CreateBusiness(ctx context.Context, actorID uuid.UUID,
 	if actorRole == user.RoleAdmin && input.OwnerID != nil {
 		ownerID = *input.OwnerID
 	}
-	b, err := business.New(ownerID, input.Name, input.Description, input.Category, input.Address, input.Latitude, input.Longitude, input.Phone)
+	b, err := business.New(ownerID, input.Name, input.Description, input.Category, input.Address, input.Latitude, input.Longitude, input.Phone, s.now.UTC())
 	if err != nil {
 		return nil, err
 	}
@@ -145,6 +158,14 @@ func (s *BusinessService) CreateBusiness(ctx context.Context, actorID uuid.UUID,
 		return nil, err
 	}
 	b.ThemeColors = colors
+
+	if input.Branding != nil {
+		branding, err := business.NormalizeBranding(*input.Branding, "branding")
+		if err != nil {
+			return nil, err
+		}
+		b.Branding = branding
+	}
 
 	if input.LogoFileID != nil {
 		if err := s.assertOwnedFile(ctx, ownerID, *input.LogoFileID); err != nil {
@@ -238,6 +259,13 @@ func (s *BusinessService) UpdateBusiness(ctx context.Context, actorID uuid.UUID,
 		}
 		b.ThemeColors = colors
 	}
+	if input.Branding != nil {
+		branding, err := business.NormalizeBranding(*input.Branding, "branding")
+		if err != nil {
+			return nil, err
+		}
+		b.Branding = branding
+	}
 	if input.GalleryImageURLs != nil {
 		b.GalleryImageURLs = input.GalleryImageURLs
 	}
@@ -271,7 +299,7 @@ func (s *BusinessService) UpdateBusiness(ctx context.Context, actorID uuid.UUID,
 		}
 		b.Status = *input.Status
 	}
-	b.UpdatedAt = s.now().UTC()
+	b.UpdatedAt = s.now.UTC()
 	b.SyncLegacyWorkingHours()
 	if err := s.businesses.Update(ctx, b); err != nil {
 		return nil, err
@@ -334,17 +362,48 @@ type PublicBusiness struct {
 	Services          []service.Service          `json:"services"`
 	Staff             []staff.StaffMember        `json:"staff"`
 	BookingAcceptance business.BookingAcceptance `json:"booking_acceptance"`
+	// Preview is true when the page was served through a preview link rather
+	// than because it is published. Booking is closed in that mode.
+	Preview bool `json:"preview"`
 }
 
 // GetPublicBusiness serves the customer-facing page. The page is only served
 // once the owner published it and an admin approved the business.
-func (s *BusinessService) GetPublicBusiness(ctx context.Context, slug string) (*PublicBusiness, error) {
+//
+// A valid preview token stands in for both, so an owner can review the page
+// before it goes live. Preview is read-only: the response says so, and public
+// booking checks publication for itself rather than trusting this call.
+func (s *BusinessService) GetPublicBusiness(ctx context.Context, slug, previewToken string) (*PublicBusiness, error) {
 	b, err := s.businesses.FindBySlug(ctx, strings.ToLower(strings.TrimSpace(slug)))
 	if err != nil {
 		return nil, err
 	}
-	if err := b.Bookable(); err != nil {
-		return nil, err
+	preview := false
+	if strings.TrimSpace(previewToken) != "" {
+		if s.preview == nil {
+			return nil, apperror.New(apperror.Unavailable, "preview links are not configured")
+		}
+		previewed, err := s.preview.verify(previewToken)
+		if err != nil {
+			return nil, err
+		}
+		if previewed != b.ID {
+			return nil, apperror.NewDetailed(apperror.Forbidden, CodePreviewTokenInvalid,
+				"the preview link is invalid or has expired", nil)
+		}
+		preview = true
+	}
+	if !preview {
+		if err := b.Bookable(); err != nil {
+			return nil, err
+		}
+		// Publishing and admin approval are not enough on their own: the public
+		// page is a paid feature.
+		if s.entitlements != nil {
+			if err := s.entitlements.RequireActive(ctx, b.ID); err != nil {
+				return nil, err
+			}
+		}
 	}
 	services, err := s.services.ListByBusiness(ctx, b.ID, true)
 	if err != nil {
@@ -358,7 +417,15 @@ func (s *BusinessService) GetPublicBusiness(ctx context.Context, slug string) (*
 	if err != nil {
 		return nil, err
 	}
-	return &PublicBusiness{Business: b, Services: services, Staff: members, BookingAcceptance: acceptance}, nil
+	if preview {
+		// A preview must never look bookable, whatever the acceptance window
+		// says, so the frontend cannot render a live booking button from it.
+		acceptance = business.BookingAcceptance{IsOpen: false}
+	}
+	return &PublicBusiness{
+		Business: b, Services: services, Staff: members,
+		BookingAcceptance: acceptance, Preview: preview,
+	}, nil
 }
 
 func (s *BusinessService) bookingAcceptance(b *business.Business) (business.BookingAcceptance, error) {
@@ -367,7 +434,7 @@ func (s *BusinessService) bookingAcceptance(b *business.Business) (business.Book
 		return business.BookingAcceptance{}, err
 	}
 	availability := common.Availability{BookingSettings: b.BookingSettings}
-	reopensAt := availability.OnlineBookingReopensAt(s.now(), loc)
+	reopensAt := availability.OnlineBookingReopensAt(s.now.Now(), loc)
 	if reopensAt == nil {
 		return business.BookingAcceptance{IsOpen: true}, nil
 	}
@@ -416,13 +483,30 @@ func (s *BusinessService) CheckSlug(ctx context.Context, actorID uuid.UUID, acto
 
 // SetPublished flips the owner-controlled publish switch. Admin review status
 // is tracked separately and is not affected.
-func (s *BusinessService) SetPublished(ctx context.Context, actorID uuid.UUID, actorRole user.Role, id uuid.UUID, published bool) (*business.Business, error) {
+//
+// Publishing needs an active subscription; unpublishing never does, so a
+// business whose term lapsed can still take its page down.
+func (s *BusinessService) SetPublished(ctx context.Context, actor Actor, actorRole user.Role, id uuid.UUID, published bool) (*business.Business, error) {
+	actorID := uuid.Nil
+	if actor.ID != nil {
+		actorID = *actor.ID
+	}
 	if _, err := s.requireBusinessManager(ctx, actorID, actorRole, id); err != nil {
 		return nil, err
+	}
+	if published && s.entitlements != nil {
+		if err := s.entitlements.RequireActive(ctx, id); err != nil {
+			return nil, err
+		}
 	}
 	if err := s.businesses.SetPublished(ctx, id, published); err != nil {
 		return nil, err
 	}
+	action := audit.ActionBusinessUnpublished
+	if published {
+		action = audit.ActionBusinessPublished
+	}
+	s.audit.Record(ctx, actor, action, audit.EntityBusiness, &id, &id, nil)
 	return s.businesses.FindByID(ctx, id)
 }
 
@@ -430,12 +514,18 @@ func (s *BusinessService) CreateService(ctx context.Context, actorID uuid.UUID, 
 	if _, err := s.requireBusinessManager(ctx, actorID, actorRole, businessID); err != nil {
 		return nil, err
 	}
-	svc, err := service.New(businessID, input.Name, input.Description, input.DurationMinutes, input.PriceRials)
+	svc, err := service.New(businessID, input.Name, input.Description, input.DurationMinutes, input.PriceRials, s.now.UTC())
 	if err != nil {
 		return nil, err
 	}
 	if input.Active != nil {
 		svc.Active = *input.Active
+	}
+	if input.SortOrder != nil {
+		if *input.SortOrder < 0 {
+			return nil, apperror.NewField("sort_order", "sort_order cannot be negative")
+		}
+		svc.SortOrder = *input.SortOrder
 	}
 	if err := s.services.Create(ctx, svc); err != nil {
 		return nil, err
@@ -478,7 +568,13 @@ func (s *BusinessService) UpdateService(ctx context.Context, actorID uuid.UUID, 
 	if input.Active != nil {
 		svc.Active = *input.Active
 	}
-	svc.UpdatedAt = s.now().UTC()
+	if input.SortOrder != nil {
+		if *input.SortOrder < 0 {
+			return nil, apperror.NewField("sort_order", "sort_order cannot be negative")
+		}
+		svc.SortOrder = *input.SortOrder
+	}
+	svc.UpdatedAt = s.now.UTC()
 	if err := s.services.Update(ctx, svc); err != nil {
 		return nil, err
 	}
@@ -507,16 +603,23 @@ func (s *BusinessService) CreateStaff(ctx context.Context, actorID uuid.UUID, ac
 	if _, err := s.requireBusinessManager(ctx, actorID, actorRole, businessID); err != nil {
 		return nil, err
 	}
-	for _, serviceID := range input.AssignedServiceIDs {
-		svc, err := s.services.FindByID(ctx, serviceID)
-		if err != nil {
-			return nil, err
-		}
-		if svc.BusinessID != businessID {
-			return nil, apperror.New(apperror.Invalid, "assigned service does not belong to this business")
+	if err := s.assertServicesBelongToBusiness(ctx, businessID, input.AssignedServiceIDs); err != nil {
+		return nil, err
+	}
+	// Two active members of one business must not share a name. Without this a
+	// repeated wizard submission quietly leaves a second "default" member
+	// behind, which then shows up twice on the public page.
+	existing, err := s.staff.ListByBusiness(ctx, businessID, true)
+	if err != nil {
+		return nil, err
+	}
+	for _, member := range existing {
+		if strings.EqualFold(strings.TrimSpace(member.Name), strings.TrimSpace(input.Name)) {
+			return nil, apperror.NewDetailed(apperror.Conflict, "STAFF_NAME_TAKEN",
+				"an active staff member with this name already exists", nil)
 		}
 	}
-	member, err := staff.New(businessID, input.UserID, input.Name, input.Bio, input.AssignedServiceIDs)
+	member, err := staff.New(businessID, input.UserID, input.Name, input.Bio, input.AssignedServiceIDs, s.now.UTC())
 	if err != nil {
 		return nil, err
 	}

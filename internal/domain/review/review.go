@@ -35,10 +35,15 @@ type Review struct {
 type ListFilter struct {
 	BusinessID *uuid.UUID
 	Status     *Status
+	MinRating  *int
+	// Search matches the review comment.
+	Search string
+	// Sort names a column and a direction, such as "rating:desc".
+	Sort       string
 	Pagination pagination.Page
 }
 
-func New(b booking.Booking, customerID uuid.UUID, rating int, comment string, imageURLs []string) (*Review, error) {
+func New(b booking.Booking, customerID uuid.UUID, rating int, comment string, imageURLs []string, now time.Time) (*Review, error) {
 	if err := CanReview(b, customerID); err != nil {
 		return nil, err
 	}
@@ -48,7 +53,7 @@ func New(b booking.Booking, customerID uuid.UUID, rating int, comment string, im
 	if imageURLs == nil {
 		imageURLs = []string{}
 	}
-	now := time.Now().UTC()
+	now = now.UTC()
 	return &Review{
 		ID:         uuid.New(),
 		BookingID:  b.ID,

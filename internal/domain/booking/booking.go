@@ -66,10 +66,18 @@ type ListFilter struct {
 	From       *time.Time
 	To         *time.Time
 	Status     *Status
+	Source     *Source
+	// Search matches the customer name or phone.
+	Search string
+	// Sort names a column and a direction, such as "start_time:asc".
+	Sort       string
 	Pagination pagination.Page
 }
 
-func New(customerID *uuid.UUID, businessID, serviceID uuid.UUID, staffID *uuid.UUID, start time.Time, durationMinutes int, notes string) (*Booking, error) {
+// New builds a booking for a signed-in customer. The caller passes the current
+// instant so the whole request path shares one clock and a test never depends
+// on the date it runs on.
+func New(customerID *uuid.UUID, businessID, serviceID uuid.UUID, staffID *uuid.UUID, start time.Time, durationMinutes int, notes string, now time.Time) (*Booking, error) {
 	if businessID == uuid.Nil || serviceID == uuid.Nil {
 		return nil, apperror.New(apperror.Invalid, "business and service ids are required")
 	}
@@ -81,7 +89,7 @@ func New(customerID *uuid.UUID, businessID, serviceID uuid.UUID, staffID *uuid.U
 	if err := ValidateServiceDuration(start, end, durationMinutes); err != nil {
 		return nil, err
 	}
-	now := time.Now().UTC()
+	now = now.UTC()
 	if !start.After(now) {
 		return nil, apperror.New(apperror.Invalid, "booking start time must be in the future")
 	}
@@ -104,8 +112,8 @@ func New(customerID *uuid.UUID, businessID, serviceID uuid.UUID, staffID *uuid.U
 // NewGuest creates a booking made from the public page. It is confirmed on the
 // spot: the owner never has to approve it, and the slot becomes unavailable to
 // everyone else as soon as it is stored.
-func NewGuest(businessID, serviceID uuid.UUID, staffID *uuid.UUID, start time.Time, durationMinutes int, name, phone, notes, trackingToken string) (*Booking, error) {
-	b, err := New(nil, businessID, serviceID, staffID, start, durationMinutes, notes)
+func NewGuest(businessID, serviceID uuid.UUID, staffID *uuid.UUID, start time.Time, durationMinutes int, name, phone, notes, trackingToken string, now time.Time) (*Booking, error) {
+	b, err := New(nil, businessID, serviceID, staffID, start, durationMinutes, notes, now)
 	if err != nil {
 		return nil, err
 	}
@@ -120,8 +128,8 @@ func NewGuest(businessID, serviceID uuid.UUID, staffID *uuid.UUID, start time.Ti
 }
 
 // NewManual creates a booking the owner took by phone or in person.
-func NewManual(businessID, serviceID uuid.UUID, staffID *uuid.UUID, start time.Time, durationMinutes int, name, phone, notes, idempotencyKey string) (*Booking, error) {
-	b, err := New(nil, businessID, serviceID, staffID, start, durationMinutes, notes)
+func NewManual(businessID, serviceID uuid.UUID, staffID *uuid.UUID, start time.Time, durationMinutes int, name, phone, notes, idempotencyKey string, now time.Time) (*Booking, error) {
+	b, err := New(nil, businessID, serviceID, staffID, start, durationMinutes, notes, now)
 	if err != nil {
 		return nil, err
 	}
@@ -153,7 +161,7 @@ func Overlaps(existingStart, existingEnd, start, end time.Time) bool {
 	return existingStart.Before(end) && existingEnd.After(start)
 }
 
-func (b *Booking) Cancel(status Status) error {
+func (b *Booking) Cancel(status Status, now time.Time) error {
 	if b.Status != StatusPending && b.Status != StatusConfirmed {
 		return apperror.New(apperror.Invalid, "only pending or confirmed bookings can be cancelled")
 	}
@@ -161,7 +169,7 @@ func (b *Booking) Cancel(status Status) error {
 		return apperror.New(apperror.Invalid, "invalid cancellation status")
 	}
 	b.Status = status
-	b.UpdatedAt = time.Now().UTC()
+	b.UpdatedAt = now.UTC()
 	return nil
 }
 
@@ -174,13 +182,21 @@ func (s Status) Valid() bool {
 	}
 }
 
+// Guard carries the invariants the database has to enforce while a booking is
+// inserted. The application checks them too, but only the repository runs its
+// check inside the transaction that writes the row, which is what makes two
+// concurrent requests for the same slot impossible.
+type Guard struct {
+	// GapMinutes is the minimum distance between the end of one appointment
+	// and the start of the next. Zero means back-to-back bookings are allowed.
+	GapMinutes int
+}
+
 type Repository interface {
-	Create(ctx context.Context, booking *Booking) error
+	Create(ctx context.Context, booking *Booking, guard Guard) error
 	FindByID(ctx context.Context, id uuid.UUID) (*Booking, error)
 	FindByIdempotencyKey(ctx context.Context, businessID uuid.UUID, key string) (*Booking, error)
 	UpdateStatus(ctx context.Context, id uuid.UUID, status Status) error
-	HasStaffConflict(ctx context.Context, staffID uuid.UUID, start, end time.Time, excludeBookingID *uuid.UUID) (bool, error)
-	HasBusinessConflict(ctx context.Context, businessID uuid.UUID, start, end time.Time, excludeBookingID *uuid.UUID) (bool, error)
 	// ListActiveBetween returns the bookings that still occupy time in a range,
 	// so a whole day of slots can be generated with one query.
 	ListActiveBetween(ctx context.Context, businessID uuid.UUID, from, to time.Time) ([]Booking, error)

@@ -31,7 +31,7 @@ type User struct {
 	DeletedAt       *time.Time `json:"deleted_at,omitempty"`
 }
 
-func NewWithPhone(phone, fullName string, role Role) (*User, error) {
+func NewWithPhone(phone, fullName string, role Role, now time.Time) (*User, error) {
 	phone = strings.TrimSpace(phone)
 	if phone == "" {
 		return nil, apperror.New(apperror.Invalid, "phone is required")
@@ -39,19 +39,27 @@ func NewWithPhone(phone, fullName string, role Role) (*User, error) {
 	if role != RoleBusinessOwner {
 		return nil, apperror.New(apperror.Invalid, "OTP registration is only available for business owners")
 	}
-	now := time.Now().UTC()
+	now = now.UTC()
 	return &User{
 		ID: uuid.New(), Username: "phone:" + phone, Phone: phone, FullName: strings.TrimSpace(fullName),
 		Role: role, PhoneVerifiedAt: &now, CreatedAt: now, UpdatedAt: now,
 	}, nil
 }
 
+// ListFilter is the shared shape every admin listing uses: an optional
+// free-text search, typed filters, an explicit sort, and pagination.
 type ListFilter struct {
-	Role       *Role
+	Role *Role
+	// Search matches the username, full name, or phone. An empty value matches
+	// everything.
+	Search string
+	// Sort names a column and a direction, such as "created_at:desc". An
+	// unknown value falls back to the default rather than failing the request.
+	Sort       string
 	Pagination pagination.Page
 }
 
-func New(username, passwordHash, fullName string, role Role) (*User, error) {
+func New(username, passwordHash, fullName string, role Role, now time.Time) (*User, error) {
 	username = strings.TrimSpace(strings.ToLower(username))
 	fullName = strings.TrimSpace(fullName)
 	if username == "" {
@@ -63,7 +71,7 @@ func New(username, passwordHash, fullName string, role Role) (*User, error) {
 	if !role.Valid() {
 		return nil, apperror.New(apperror.Invalid, "invalid user role")
 	}
-	now := time.Now().UTC()
+	now = now.UTC()
 	return &User{
 		ID:           uuid.New(),
 		Username:     username,

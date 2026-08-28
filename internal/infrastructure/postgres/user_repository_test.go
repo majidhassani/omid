@@ -25,7 +25,7 @@ func TestUserRepositoryCreateAndFindByUsername(t *testing.T) {
 	defer pool.Close()
 
 	repo := NewUserRepository(pool)
-	u, err := user.New("repo-"+uuid.NewString(), "$2a$10$testhash", "Repo User", user.RoleCustomer)
+	u, err := user.New("repo-"+uuid.NewString(), "$2a$10$testhash", "Repo User", user.RoleCustomer, time.Now())
 	if err != nil {
 		t.Fatalf("new user: %v", err)
 	}
